@@ -1,10 +1,8 @@
 import type { Request, Response } from 'express';
 import { lanModeConfigured, mintApiToken, mintWildcardToken, publicUser, requireAccount, sendSignedIn } from './auth.js';
 import { jwtAuthConfigured } from './config.js';
-import {
-  MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, loginUser, mergeBankrolls, registerUser, resetPassword,
-  securityQuestionFor,
-} from './users.js';
+import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH } from '../shared/accountRules.js';
+import { loginUser, mergeBankrolls, registerUser, resetPassword, securityQuestionFor } from './users.js';
 import type { SavedBankroll } from './users.js';
 import { portfolioConfigured, portfolioUrl } from './portfolio.js';
 import { httpError } from './errors.js';

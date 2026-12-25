@@ -120,7 +120,7 @@ test('LAN posture: status carries a wildcard token, /api/auth/token returns it u
     const reg = await fetch(`${base}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'lanplayer', password: 'password123' }),
+      body: JSON.stringify({ username: 'lanplayer', password: 'password-123' }),
     });
     assert.equal(reg.status, 403);
   });
@@ -151,7 +151,7 @@ test('public posture: register then /api/auth/me round-trips the account', async
     const created = await fetch(`${base}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'round', password: 'longpassword', question: QUESTION, answer: 'rex' }),
+      body: JSON.stringify({ username: 'round', password: 'long-password', question: QUESTION, answer: 'rex' }),
     });
     assert.equal(created.status, 201);
     const { token, user } = await created.json() as { token: string; user: { username: string } };
@@ -182,11 +182,11 @@ test('public posture: registration rejects a bad username, a short password, no 
     });
 
     const security = { question: QUESTION, answer: 'rex' };
-    assert.equal((await post({ username: 'not a name!', password: 'longpassword', ...security })).status, 400);
+    assert.equal((await post({ username: 'not a name!', password: 'long-password', ...security })).status, 400);
     assert.equal((await post({ username: 'shortpw', password: 'abc', ...security })).status, 400);
-    assert.equal((await post({ username: 'noquestion', password: 'longpassword' })).status, 400);
-    assert.equal((await post({ username: 'dupe', password: 'longpassword', ...security })).status, 201);
-    assert.equal((await post({ username: 'DUPE', password: 'longpassword', ...security })).status, 409);
+    assert.equal((await post({ username: 'noquestion', password: 'long-password' })).status, 400);
+    assert.equal((await post({ username: 'dupe', password: 'long-password', ...security })).status, 201);
+    assert.equal((await post({ username: 'DUPE', password: 'long-password', ...security })).status, 409);
     // Missing fields entirely, rather than invalid ones.
     assert.equal((await post({ username: 'nopass' })).status, 400);
     assert.equal((await post('a string, not an object')).status, 400);
@@ -198,7 +198,7 @@ test('guest posture: the account endpoints report that accounts are off', async 
     const res = await fetch(`${base}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'guest', password: 'longpassword' }),
+      body: JSON.stringify({ username: 'guest', password: 'long-password' }),
     });
     assert.equal(res.status, 501);
     assert.match((await res.json() as { error: string }).error, /not enabled/);
@@ -211,7 +211,7 @@ test('LAN posture: registration and sign-in are refused outright', async () => {
       const res = await fetch(`${base}/api/auth/${route}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'lanplayer', password: 'longpassword' }),
+        body: JSON.stringify({ username: 'lanplayer', password: 'long-password' }),
       });
       assert.equal(res.status, 403, route);
       assert.match((await res.json() as { error: string }).error, /LAN mode/);
@@ -226,16 +226,16 @@ test('public posture: a password reset needs the security answer and retires old
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(body),
     });
-    const created = await post('register', { username: 'resetme', password: 'longpassword', question: QUESTION, answer: 'Smith' });
+    const created = await post('register', { username: 'resetme', password: 'long-password', question: QUESTION, answer: 'Smith' });
     const { token } = await created.json() as { token: string };
 
     assert.deepEqual(await (await post('reset-question', { username: 'resetme' })).json(), { question: QUESTION });
-    assert.equal((await post('reset-password', { username: 'resetme', answer: 'jones', password: 'newpassword' })).status, 400);
-    assert.equal((await post('reset-password', { username: 'resetme', answer: ' SMITH ', password: 'newpassword' })).status, 200);
+    assert.equal((await post('reset-password', { username: 'resetme', answer: 'jones', password: 'new-password' })).status, 400);
+    assert.equal((await post('reset-password', { username: 'resetme', answer: ' SMITH ', password: 'new-password' })).status, 200);
 
     const me = await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
     assert.equal(me.status, 401, 'the token from before the reset no longer works');
-    const login = await post('login', { username: 'resetme', password: 'newpassword' });
+    const login = await post('login', { username: 'resetme', password: 'new-password' });
     const { token: fresh } = await login.json() as { token: string };
     assert.equal((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${fresh}` } })).status, 200);
   });

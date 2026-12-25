@@ -185,7 +185,7 @@ app emits `Strict-Transport-Security` on HTTPS responses automatically - set
 
 Each player:
 
-1. Opens the tracker and uses **Sign in** / **Register** in the header (Playing as is hidden until then). Accounts are a username (3-20 letters, numbers, `_` or `-`) and password, plus a security question picked when registering; **Forgot password?** resets the password with its answer, and a reset stops every token issued before it. Usernames are public: registering says when one is taken, and **Forgot password?** says when there is no such account.
+1. Opens the tracker and uses **Sign in** / **Register** in the header (Playing as is hidden until then). Accounts are a username (3-20 letters, numbers, `_` or `-`) and password (8-128 characters with at least one symbol), plus a security question picked when registering; **Forgot password?** resets the password with its answer, and a reset stops every token issued before it. Usernames are public: registering says when one is taken, and **Forgot password?** says when there is no such account.
 2. Clicks **Copy plugin token** and pastes it into Ronovo's Sync Tool's **Sync Settings → API Token** in RuneLite
 3. Logs into OSRS and syncs. The first sync binds that Jagex account and claims the character name. Alts on the same Jagex account claim automatically when you sync them with the same token. A different Jagex account needs a different site login.
 

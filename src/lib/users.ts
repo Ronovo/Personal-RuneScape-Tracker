@@ -8,6 +8,9 @@ import { storageKey } from './storageKey.js';
 import { dataDir, readJsonOrDefault, storagePathFor } from './jsonStore.js';
 import { jwtAuthConfigured } from './config.js';
 import { serialize } from './serialize.js';
+import {
+  MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH, PASSWORD_RULE, USERNAME_RULE,
+} from '../shared/accountRules.js';
 import { MAX_SECURITY_ANSWER, SECURITY_QUESTIONS, normalizeAnswer } from '../shared/securityQuestions.js';
 
 // promisify() picks the no-options overload, which drops the cost parameters
@@ -20,8 +23,6 @@ const scryptAsync = promisify(scrypt) as (
 ) => Promise<Buffer>;
 
 const ACCOUNT_HASH_RE = /^-?[0-9]{1,19}$/;
-export const MAX_USERNAME_LENGTH = 20;
-export const MAX_PASSWORD_LENGTH = 200;
 const USERNAME_RE = new RegExp(`^[A-Za-z0-9_-]{3,${MAX_USERNAME_LENGTH}}$`);
 
 function usersDir(): string {
@@ -152,8 +153,8 @@ async function saveUser(user: UserRecord): Promise<void> {
 }
 
 function checkPassword(password: string): void {
-  if (!password || password.length < 8) {
-    throw httpError('Password must be at least 8 characters', 400);
+  if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH || !/[^A-Za-z0-9]/.test(password)) {
+    throw httpError(PASSWORD_RULE, 400);
   }
 }
 
@@ -193,7 +194,7 @@ export async function registerUser(username: string, password: string, question:
     throw httpError('Account auth is not enabled on this server', 501);
   }
   if (!USERNAME_RE.test(username)) {
-    throw httpError(`Usernames are 3-${MAX_USERNAME_LENGTH} letters, numbers, _ or -`, 400);
+    throw httpError(USERNAME_RULE, 400);
   }
   checkPassword(password);
   checkSecurityAnswer(question, answer);

@@ -1,5 +1,6 @@
 // The Log in, Register and Link Your Account pages. All go back to the main page once signed in.
 
+import { PASSWORD_RULE, USERNAME_RULE } from '../shared/accountRules.js';
 import { MAX_SECURITY_ANSWER, SECURITY_QUESTIONS } from '../shared/securityQuestions.js';
 import { el, errorMessage, escapeHtml } from './format.js';
 import { syncBankrolls } from './identity.js';
@@ -30,6 +31,11 @@ function fillSecurityFields(): void {
   for (const input of document.querySelectorAll<HTMLInputElement>('.answer-input')) {
     input.maxLength = MAX_SECURITY_ANSWER;
   }
+}
+
+function fillRules(): void {
+  for (const note of document.querySelectorAll('.username-rule')) note.textContent = USERNAME_RULE;
+  for (const note of document.querySelectorAll('.password-rule')) note.textContent = PASSWORD_RULE;
 }
 
 // Only one of a page's forms shows at a time.
@@ -105,7 +111,7 @@ function wireLogin(): void {
     if (answerField.hidden) {
       const question = el('resetQuestion');
       question.textContent = await resetQuestion(username);
-      for (const field of [question, answerField, el('resetPasswordField')]) field.hidden = false;
+      for (const field of [question, answerField, el('resetPasswordField'), el('resetPasswordRule')]) field.hidden = false;
       el<HTMLInputElement>('resetUsername').readOnly = true;
       el('resetSubmitBtn').textContent = 'Reset password';
       el<HTMLElement | null>('resetAnswer')?.focus();
@@ -159,6 +165,7 @@ async function mountAccountPage(): Promise<void> {
     return;
   }
   fillSecurityFields();
+  fillRules();
   wirePagePortfolioButton(status);
   if (el<HTMLElement | null>('registerForm')) wireRegister();
   if (el<HTMLElement | null>('loginForm')) wireLogin();

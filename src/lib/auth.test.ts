@@ -13,7 +13,7 @@ const { mintApiToken, mintWildcardToken, requireBearerToken, extractBearerToken 
 const { registerUser, loginUser, bindJagexAccountForSync } = await import('./users.js');
 
 before(async () => {
-  await registerUser('jwt-user', 'password123', SECURITY_QUESTIONS[0], 'rex');
+  await registerUser('jwt-user', 'password-123', SECURITY_QUESTIONS[0], 'rex');
 });
 
 after(async () => {
@@ -28,7 +28,7 @@ function fakeReq(authorization?: string) {
 }
 
 test('mintApiToken returns a verifiable JWT', async () => {
-  const user = await loginUser('jwt-user', 'password123');
+  const user = await loginUser('jwt-user', 'password-123');
   const token = await mintApiToken(user.id);
   assert.match(token, /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
 });
@@ -41,7 +41,7 @@ test('mintWildcardToken is deterministic across mints', async () => {
 });
 
 test('requireBearerToken accepts a scoped JWT and attaches auth context', async () => {
-  const user = await loginUser('jwt-user', 'password123');
+  const user = await loginUser('jwt-user', 'password-123');
   await bindJagexAccountForSync(user.id, 'TestRsn', '4242');
   const token = await mintApiToken(user.id);
   const req = fakeReq(`Bearer ${token}`);
@@ -93,7 +93,7 @@ test('extractBearerToken parses Authorization header', () => {
 test('a token minted before tokens carried a version still works for an account that never changed its password', async () => {
   const { SignJWT } = await import('jose');
   const secret = new TextEncoder().encode('test-jwt-secret-for-auth-suite');
-  const user = await loginUser('jwt-user', 'password123');
+  const user = await loginUser('jwt-user', 'password-123');
   const unversioned = await new SignJWT({ typ: 'api', sub: user.id }).setProtectedHeader({ alg: 'HS256' }).sign(secret);
   const req = fakeReq(`Bearer ${unversioned}`);
   await requireBearerToken(req);

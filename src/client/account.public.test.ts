@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { byId, click, loadPage, runScript, settle, type Page, type Route } from './pageHarness.test.js';
+import { PASSWORD_RULE, USERNAME_RULE } from '../shared/accountRules.js';
 import { MAX_SECURITY_ANSWER, SECURITY_QUESTIONS } from '../shared/securityQuestions.js';
 
 const ROUTES: Record<string, Route> = {
@@ -38,6 +39,12 @@ test('registering offers every security question and keeps answers to the limit'
   assert.equal(byId<HTMLInputElement>(page, 'registerAnswer').maxLength, MAX_SECURITY_ANSWER);
   assert.equal(byId(page, 'portfolioLink').hidden, false);
   assert.equal(byId(page, 'pagePortfolioBtn').textContent, 'Log in as Gambler');
+});
+
+test('the register page states the username and password rules', async () => {
+  const page = await open('register.html');
+  const text = byId(page, 'registerForm').textContent;
+  assert.ok(text?.includes(`${USERNAME_RULE} ${PASSWORD_RULE}`));
 });
 
 test('registering checks the passwords match, then signs in and goes home', async () => {
@@ -105,8 +112,11 @@ test('a forgotten password is reset in two steps, and Back reloads the log in pa
   assert.equal(byId(page, 'resetForm').hidden, false);
   assert.ok(byId(page, 'loginLinks').hasAttribute('hidden'));
 
+  assert.equal(byId(page, 'resetPasswordRule').hidden, true);
   fill(page, { resetUsername: ' pilot ' });
   await submit(page, 'resetForm');
+  assert.equal(byId(page, 'resetPasswordRule').hidden, false);
+  assert.equal(byId(page, 'resetPasswordRule').textContent, PASSWORD_RULE);
   assert.equal(byId(page, 'resetQuestion').textContent, SECURITY_QUESTIONS[2]);
   assert.equal(byId(page, 'resetAnswerField').hidden, false);
   assert.equal(byId<HTMLInputElement>(page, 'resetUsername').readOnly, true);

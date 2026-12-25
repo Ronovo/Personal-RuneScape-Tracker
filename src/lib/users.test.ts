@@ -18,7 +18,7 @@ const { SECURITY_QUESTIONS } = await import('../shared/securityQuestions.js');
 
 const QUESTION = SECURITY_QUESTIONS[1]!;
 
-function register(username: string, password = 'longpassword') {
+function register(username: string, password = 'long-password') {
   return registerUser(username, password, QUESTION, 'Rex');
 }
 
@@ -34,7 +34,7 @@ test('register and login round-trip', async () => {
   assert.equal(created.username, 'player');
   assert.deepEqual(created.rsns, []);
 
-  const loggedIn = await loginUser('PLAYER', 'longpassword');
+  const loggedIn = await loginUser('PLAYER', 'long-password');
   assert.equal(loggedIn.id, created.id);
 });
 
@@ -68,8 +68,8 @@ test('registerUser only takes plain usernames', async () => {
 });
 
 test('registerUser needs a listed security question and an answer', async () => {
-  await assert.rejects(() => registerUser('noquestion', 'longpassword', 'Favorite color?', 'blue'), /Pick a security question/);
-  await assert.rejects(() => registerUser('noanswer', 'longpassword', QUESTION, '   '), /Answer your security question/);
+  await assert.rejects(() => registerUser('noquestion', 'long-password', 'Favorite color?', 'blue'), /Pick a security question/);
+  await assert.rejects(() => registerUser('noanswer', 'long-password', QUESTION, '   '), /Answer your security question/);
 });
 
 test('the username index is stored under a hash, not the name itself', async () => {
@@ -80,11 +80,19 @@ test('the username index is stored under a hash, not the name itself', async () 
   assert.ok(!entries.includes('Indexed.json'));
 });
 
+test('a new password needs 8-128 characters and a symbol', async () => {
+  for (const password of ['short-1', `${'x'.repeat(128)}!`, 'nosymbols123', '']) {
+    await assert.rejects(() => register('ruled', password), /Passwords are 8-128 characters with at least one symbol/, password);
+  }
+  assert.equal((await register('ruled', `${'x'.repeat(127)}!`)).username, 'ruled');
+  await assert.rejects(() => resetPassword('ruled', 'rex', 'nosymbols123'), /with at least one symbol/);
+});
+
 // Usernames are hashed into the index path, so a login attempt can't read
 // outside the users directory.
 test('loginUser rejects path-shaped names with the same 401 as a wrong password', async () => {
   await assert.rejects(
-    () => loginUser('a@x.co/../../sync-decoy/victim', 'longpassword'),
+    () => loginUser('a@x.co/../../sync-decoy/victim', 'long-password'),
     (err: unknown) => {
       assert.equal((err as { statusCode?: number }).statusCode, 401);
       assert.match((err as Error).message, /Invalid username or password/);
@@ -99,9 +107,9 @@ test('an index entry pointing at a missing account does not block registration',
   const user = await register('halfway');
   await fs.rm(path.join(usersTmp, `${user.id}.json`));
 
-  const retried = await register('halfway', 'differentpassword');
+  const retried = await register('halfway', 'different-password');
   assert.notEqual(retried.id, user.id);
-  assert.equal((await loginUser('halfway', 'differentpassword')).id, retried.id);
+  assert.equal((await loginUser('halfway', 'different-password')).id, retried.id);
 });
 
 test('a live account still blocks a second registration on the same name', async () => {
@@ -113,29 +121,29 @@ test('a new hash records its scrypt cost parameters', async () => {
   const user = await register('params');
   const record = JSON.parse(await fs.readFile(path.join(usersTmp, `${user.id}.json`), 'utf8'));
   assert.match(record.passwordHash, /^scrypt:16384:8:1:[^:]+:.+$/);
-  assert.equal((await loginUser('params', 'longpassword')).id, user.id);
+  assert.equal((await loginUser('params', 'long-password')).id, user.id);
 });
 
 test('the right security answer resets the password and stamps the change', async () => {
   const user = await register('forgetful');
   assert.equal(await securityQuestionFor('Forgetful'), QUESTION);
-  await assert.rejects(() => resetPassword('forgetful', 'cat', 'newpassword'), /That answer is wrong/);
-  await resetPassword('forgetful', '  REX ', 'newpassword');
-  assert.equal((await loginUser('forgetful', 'newpassword')).id, user.id);
+  await assert.rejects(() => resetPassword('forgetful', 'cat', 'new-password'), /That answer is wrong/);
+  await resetPassword('forgetful', '  REX ', 'new-password');
+  assert.equal((await loginUser('forgetful', 'new-password')).id, user.id);
   assert.equal((await getUserById(user.id))!.tokenVersion, 1);
 });
 
 test('wrong answers lock resets for a while', async () => {
   await register('locked');
   for (let i = 0; i < 5; i++) {
-    await assert.rejects(() => resetPassword('locked', 'cat', 'newpassword'), /That answer is wrong/);
+    await assert.rejects(() => resetPassword('locked', 'cat', 'new-password'), /That answer is wrong/);
   }
-  await assert.rejects(() => resetPassword('locked', 'rex', 'newpassword'), /Too many wrong answers/);
+  await assert.rejects(() => resetPassword('locked', 'rex', 'new-password'), /Too many wrong answers/);
 });
 
 test('an unknown username says there is no such account', async () => {
   await assert.rejects(() => securityQuestionFor('ghost'), /no account with that username/);
-  await assert.rejects(() => resetPassword('ghost', 'anything', 'newpassword'), /no account with that username/);
+  await assert.rejects(() => resetPassword('ghost', 'anything', 'new-password'), /no account with that username/);
   await register('shown');
   assert.equal(await securityQuestionFor('SHOWN'), QUESTION);
 });
@@ -143,9 +151,9 @@ test('an unknown username says there is no such account', async () => {
 test('wrong answers sent together still lock resets after five', async () => {
   await register('racer');
   const results = await Promise.allSettled(
-    Array.from({ length: 10 }, () => resetPassword('racer', 'cat', 'newpassword')));
+    Array.from({ length: 10 }, () => resetPassword('racer', 'cat', 'new-password')));
   assert.equal(results.filter((r) => r.status === 'rejected' && /That answer is wrong/.test(String(r.reason))).length, 5);
-  await assert.rejects(() => resetPassword('racer', 'rex', 'newpassword'), /Too many wrong answers/);
+  await assert.rejects(() => resetPassword('racer', 'rex', 'new-password'), /Too many wrong answers/);
 });
 
 test('a bankroll merge and a sync at the same moment keep both changes', async () => {
@@ -170,7 +178,7 @@ test('a new portfolio account login makes one account, named after it, that has 
   assert.equal((await portfolioUser('42', 'ronovo')).id, first.id);
   await register('taken2');
   assert.equal((await portfolioUser('43', 'taken2')).username, 'taken22');
-  await assert.rejects(() => resetPassword('ronovo', '', 'newpassword'), /logs in with the portfolio/);
+  await assert.rejects(() => resetPassword('ronovo', '', 'new-password'), /logs in with the portfolio/);
 });
 
 test('a portfolio name that will not do as a username becomes "player", numbered when taken', async () => {
@@ -182,7 +190,7 @@ test('a portfolio name that will not do as a username becomes "player", numbered
 });
 
 test('a security answer that is not text is no answer', async () => {
-  await assert.rejects(() => registerUser('numberanswer', 'longpassword', QUESTION, 42 as unknown as string),
+  await assert.rejects(() => registerUser('numberanswer', 'long-password', QUESTION, 42 as unknown as string),
     /Answer your security question/);
 });
 

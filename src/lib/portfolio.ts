@@ -1,4 +1,4 @@
-import { createPublicKey, randomBytes, timingSafeEqual } from 'crypto';
+import { createHash, createPublicKey, randomBytes, timingSafeEqual } from 'crypto';
 import type { KeyObject } from 'crypto';
 import type { Request, Response } from 'express';
 import { jwtVerify } from 'jose';
@@ -9,7 +9,9 @@ import { httpError } from './errors.js';
 import { getUserById, getUserByPortfolioSub, linkPortfolio, loginUser, portfolioUser } from './users.js';
 
 // Log in with a portfolio account. /sso/login sends the browser to the
-// portfolio, which posts a short-lived RS256 token back to /sso/callback. When
+// portfolio, which posts a short-lived RS256 token back to /sso/callback. The
+// browser keeps a secret in a cookie and the token carries the secret's hash,
+// the state, so a token only works in the browser that asked for it. When
 // a tracker account is linked to that portfolio account, the callback hands the
 // page a one-time code in its URL (?portfolio=), which the page trades at
 // /api/auth/portfolio for this app's own API token. The first time, it sends
@@ -95,11 +97,15 @@ function readCode(req: Request): string {
   return typeof code === 'string' ? code : '';
 }
 
+function stateFor(secret: string): string {
+  return createHash('sha256').update(secret).digest('hex');
+}
+
 export function ssoLogin(req: Request, res: Response): void {
   requireConfigured();
-  const state = randomBytes(16).toString('base64url');
-  res.cookie(STATE_COOKIE, state, { httpOnly: true, sameSite: 'lax', path: '/sso', maxAge: LOGIN_TTL_MS, secure: req.secure });
-  const query = new URLSearchParams({ app: APP_ID, return: `${req.protocol}://${req.get('host')}/sso/callback`, state });
+  const secret = randomBytes(32).toString('base64url');
+  res.cookie(STATE_COOKIE, secret, { httpOnly: true, sameSite: 'lax', path: '/sso', maxAge: LOGIN_TTL_MS, secure: req.secure });
+  const query = new URLSearchParams({ app: APP_ID, return: `${req.protocol}://${req.get('host')}/sso/callback`, state: stateFor(secret) });
   res.redirect(`${portfolioUrl()}/sso/authorize?${query.toString()}`);
 }
 
@@ -109,10 +115,10 @@ function loginFailed(res: Response, message: string): void {
 
 export async function ssoCallback(req: Request, res: Response): Promise<void> {
   requireConfigured();
-  const expected = readCookie(req, STATE_COOKIE);
+  const secret = readCookie(req, STATE_COOKIE);
   res.clearCookie(STATE_COOKIE, { path: '/sso' });
   const { state, token } = (req.body ?? {}) as Record<string, unknown>;
-  if (!expected || typeof state !== 'string' || !sameString(expected, state)) {
+  if (!secret || typeof state !== 'string' || !sameString(stateFor(secret), state)) {
     loginFailed(res, EXPIRED_LOGIN);
     return;
   }
@@ -126,7 +132,7 @@ export async function ssoCallback(req: Request, res: Response): Promise<void> {
     loginFailed(res, REJECTED_LOGIN);
     return;
   }
-  if (typeof payload.sub !== 'string' || !payload.sub) {
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.state !== state) {
     loginFailed(res, REJECTED_LOGIN);
     return;
   }
