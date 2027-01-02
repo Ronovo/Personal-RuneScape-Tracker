@@ -1,56 +1,32 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SECURITY_QUESTIONS } from '../shared/securityQuestions.js';
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
+import { mintAccountToken, mintLanToken } from './auth.js';
+import { openPlayerAccess } from './playerAccess.js';
+import { readSettings } from './settings.js';
+import { storageKey } from './storageKey.js';
+import type { SyncedData, SyncSection } from './sections.js';
+import { acceptSync, openSyncStore, parsePayload, readSection } from './sync.js';
+import { QUESTION, tempDir } from './testApp.test.js';
+import { openAccounts } from './accounts.js';
 
-// SYNC_DIR is read from SYNC_DATA_DIR at module load time, so it has to be
-// set before sync.js is first imported anywhere in this process - a plain
-// top-level `import` would already have run that code by the time we could
-// set it, since ESM imports are evaluated before the importing module's own
-// top-level statements.
-const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-sync-test-'));
-process.env.SYNC_DATA_DIR = tmpDir;
+const SECRET = 'sync-test-secret';
+const tmpDir = await tempDir();
+const usersTmp = await tempDir();
+const store = openSyncStore(tmpDir);
+const users = openAccounts(usersTmp);
+const lanAccess = openPlayerAccess(
+  readSettings({ JWT_SECRET: SECRET, LAN_MODE: '1', USERS_DATA_DIR: usersTmp }), users.records, []);
+const lanToken = await mintLanToken(SECRET);
 
-const { storageKey } = await import('./storageKey.js');
-const { assertAllowedUsername, parsePayload, acceptLeaguesSync, acceptSectionSync, loadLeaguesSync } = await import('./sync.js');
-const { requireBearerToken, requirePlayerDataAuth } = await import('./auth.js');
-// auth reads env per-request, so importing this here (before LAN_MODE is set) is fine.
-const { mintWildcardToken } = await import('./auth.js');
-
-after(async () => {
-  await fs.rm(tmpDir, { recursive: true, force: true });
-});
-
-function fakeReq(authorization?: string): Parameters<typeof requireBearerToken>[0] {
-  return { headers: { authorization } } as Parameters<typeof requireBearerToken>[0];
+function syncAll(body: unknown, token: string): Promise<SyncedData> {
+  return acceptSync(store, lanAccess, token, body);
 }
 
-function fakeSyncReq(body: unknown, token: string): Parameters<typeof acceptLeaguesSync>[0] {
-  return { headers: { authorization: `Bearer ${token}` }, body } as Parameters<typeof acceptLeaguesSync>[0];
-}
-
-function fakeSectionSyncReq(body: unknown, token: string): Parameters<typeof acceptSectionSync>[0] {
-  return { headers: { authorization: `Bearer ${token}` }, body } as Parameters<typeof acceptSectionSync>[0];
-}
-
-// Runs fn in LAN posture (JWT_SECRET + LAN_MODE set), handing it a freshly
-// minted wildcard token. Restores env afterwards - and awaits fn itself so the
-// restore can't fire while an async test body is still mid-flight.
-async function withLanMode<T>(fn: (token: string) => T | Promise<T>): Promise<T> {
-  const savedSecret = process.env.JWT_SECRET;
-  const savedLan = process.env.LAN_MODE;
-  process.env.JWT_SECRET = 'sync-test-secret';
-  process.env.LAN_MODE = '1';
-  try {
-    return await fn(await mintWildcardToken());
-  } finally {
-    if (savedSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = savedSecret;
-    if (savedLan === undefined) delete process.env.LAN_MODE;
-    else process.env.LAN_MODE = savedLan;
-  }
+function syncSection(body: unknown, token: string, section: SyncSection): Promise<SyncedData> {
+  return acceptSync(store, lanAccess, token, body, [section]);
 }
 
 test('storageKey rejects path traversal and invalid usernames', () => {
@@ -72,29 +48,6 @@ test('parsePayload canonicalizes username to storage key form', () => {
   assert.equal(result.username, 'zezima 2');
 });
 
-test('requireBearerToken is fail-closed when no auth mode is configured', async () => {
-  const savedJwt = process.env.JWT_SECRET;
-  const savedLan = process.env.LAN_MODE;
-  delete process.env.JWT_SECRET;
-  delete process.env.LAN_MODE;
-  try {
-    await assert.rejects(() => requireBearerToken(fakeReq('Bearer anything')), /Unauthorized/);
-  } finally {
-    if (savedJwt === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = savedJwt;
-    if (savedLan === undefined) delete process.env.LAN_MODE;
-    else process.env.LAN_MODE = savedLan;
-  }
-});
-
-test('requireBearerToken rejects a bad token and accepts the wildcard token', async () => {
-  await withLanMode(async (token) => {
-    await assert.rejects(() => requireBearerToken(fakeReq('Bearer not-a-jwt')), /Unauthorized/);
-    await assert.rejects(() => requireBearerToken(fakeReq(undefined)), /Unauthorized/);
-    await requireBearerToken(fakeReq(`Bearer ${token}`));
-  });
-});
-
 test('parsePayload rejects missing/invalid fields', () => {
   assert.throws(() => parsePayload({ completedTasks: [] }), /username/i);
   assert.throws(() => parsePayload({ username: 'a', completedTasks: 'nope' }), /completedTasks/i);
@@ -102,8 +55,8 @@ test('parsePayload rejects missing/invalid fields', () => {
     parsePayload({
       username: 'a',
       completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }, { taskId: 42 }]
-    })
-  );
+    }),
+  { statusCode: 400 });
 });
 
 test('parsePayload accepts a payload that omits completedTasks entirely', () => {
@@ -130,129 +83,94 @@ test('parsePayload rejects a collection log missing groups', () => {
       username: 'a',
       completedTasks: [],
       collectionLog: { itemsObtained: 0, itemsAvailable: 0 }
-    })
-  );
+    }),
+  { statusCode: 400 });
 });
 
-test('completedTasks accepts a valid source, omitted source, and rejects an invalid one', () => {
-  assert.doesNotThrow(() =>
-    parsePayload({
-      username: 'a',
-      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01', source: 'MANUAL' }]
-    })
-  );
-  assert.doesNotThrow(() =>
-    parsePayload({
-      username: 'a',
-      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01', source: 'AUTO' }]
-    })
-  );
-  assert.doesNotThrow(() =>
-    parsePayload({
-      username: 'a',
-      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
-    })
-  );
+test('completedTasks keeps a valid source, allows none, and rejects an invalid one', () => {
+  for (const source of ['MANUAL', 'AUTO', undefined]) {
+    const parsed = parsePayload({ username: 'a', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01', source }] });
+    assert.equal(parsed.completedTasks?.[0]?.source, source);
+  }
   assert.throws(() =>
     parsePayload({
       username: 'a',
       completedTasks: [{ taskId: 't1', completedAt: '2024-01-01', source: 'bogus' }]
-    })
+    }),
+  { statusCode: 400 });
+});
+
+test('a sync keeps quests/collectionLog when a later sync omits them', async () => {
+  const first = await syncAll(
+    {
+      username: 'merge-test-user',
+      completedTasks: [],
+      quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }],
+      collectionLog: { groups: [] }
+    },
+    lanToken
   );
+  assert.equal(first.quests?.length, 1);
+  assert.ok(first.collectionLog);
+
+  const second = await syncAll(
+    { username: 'merge-test-user', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] }, lanToken
+  );
+  assert.equal(second.quests?.length, 1);
+  assert.ok(second.collectionLog);
+  assert.equal(second.completedTasks?.length, 1);
 });
 
-test('acceptLeaguesSync keeps quests/collectionLog when a later sync omits them', async () => {
-  await withLanMode(async (token) => {
-    const first = await acceptLeaguesSync(
-      fakeSyncReq(
-        {
-          username: 'merge-test-user',
-          completedTasks: [],
-          quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }],
-          collectionLog: { groups: [] }
-        },
-        token
-      )
-    );
-    assert.equal(first.quests?.length, 1);
-    assert.ok(first.collectionLog);
+test('a sync keeps completedTasks when a later sync omits it', async () => {
+  const first = await syncAll(
+    {
+      username: 'ct-merge-user',
+      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
+    },
+    lanToken
+  );
+  assert.equal(first.completedTasks?.length, 1);
 
-    const second = await acceptLeaguesSync(
-      fakeSyncReq({ username: 'merge-test-user', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] }, token)
-    );
-    assert.equal(second.quests?.length, 1);
-    assert.ok(second.collectionLog);
-    assert.equal(second.completedTasks?.length, 1);
-  });
+  const second = await syncAll(
+    {
+      username: 'ct-merge-user',
+      quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }]
+    },
+    lanToken
+  );
+  assert.equal(second.completedTasks?.length, 1);
+  assert.equal(second.completedTasks?.[0]?.taskId, 't1');
+  assert.equal(second.quests?.length, 1);
 });
 
-test('acceptLeaguesSync keeps completedTasks when a later sync omits it', async () => {
-  await withLanMode(async (token) => {
-    const first = await acceptLeaguesSync(
-      fakeSyncReq(
-        {
-          username: 'ct-merge-user',
-          completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
-        },
-        token
-      )
-    );
-    assert.equal(first.completedTasks?.length, 1);
+test('a sync keeps completedTasks when a later sync sends an empty array', async () => {
+  const first = await syncAll(
+    {
+      username: 'empty-array-user',
+      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
+    },
+    lanToken
+  );
+  assert.equal(first.completedTasks?.length, 1);
 
-    // A quests-only sync (the plugin's "Sync Quests" button) omits
-    // completedTasks entirely -- it must not wipe what's already stored.
-    const second = await acceptLeaguesSync(
-      fakeSyncReq(
-        {
-          username: 'ct-merge-user',
-          quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }]
-        },
-        token
-      )
-    );
-    assert.equal(second.completedTasks?.length, 1);
-    assert.equal(second.completedTasks?.[0]?.taskId, 't1');
-    assert.equal(second.quests?.length, 1);
-  });
-});
-
-test('acceptLeaguesSync keeps completedTasks when a later sync sends an empty array', async () => {
-  await withLanMode(async (token) => {
-    const first = await acceptLeaguesSync(
-      fakeSyncReq(
-        {
-          username: 'empty-array-user',
-          completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
-        },
-        token
-      )
-    );
-    assert.equal(first.completedTasks?.length, 1);
-
-    const second = await acceptLeaguesSync(
-      fakeSyncReq(
-        { username: 'empty-array-user', completedTasks: [] },
-        token
-      )
-    );
-    assert.equal(second.completedTasks?.length, 1);
-    assert.equal(second.completedTasks?.[0]?.taskId, 't1');
-  });
+  const second = await syncAll(
+    { username: 'empty-array-user', completedTasks: [] },
+    lanToken
+  );
+  assert.equal(second.completedTasks?.length, 1);
+  assert.equal(second.completedTasks?.[0]?.taskId, 't1');
 });
 
 test('parsePayload rejects invalid achievement diary and combat achievements', () => {
-  assert.throws(() =>
-    parsePayload({ username: 'a', achievementDiary: 'nope' })
-  );
+  assert.throws(() => parsePayload({ username: 'a', achievementDiary: 'nope' }), { statusCode: 400 });
   assert.throws(() =>
     parsePayload({
       username: 'a',
       achievementDiary: [{ area: 'ARDOUGNE', tier: 'INVALID', complete: true }]
-    })
-  );
-  assert.throws(() =>
-    parsePayload({ username: 'a', combatAchievements: { points: 'nope', tasks: [] } })
-  );
+    }),
+  { statusCode: 400 });
+  assert.throws(() => parsePayload({ username: 'a', combatAchievements: { points: 'nope', tasks: [] } }),
+    { statusCode: 400 });
 });
 
 test('parsePayload accepts achievement diary and combat achievements', () => {
@@ -269,83 +187,67 @@ test('parsePayload accepts achievement diary and combat achievements', () => {
   assert.equal(result.combatAchievements?.tasks.length, 1);
 });
 
-test('acceptLeaguesSync keeps achievementDiary when a later sync sends an empty array', async () => {
-  await withLanMode(async (token) => {
-    const first = await acceptLeaguesSync(
-      fakeSyncReq(
-        {
-          username: 'diary-user',
-          achievementDiary: [{ area: 'ARDOUGNE', tier: 'ELITE', complete: true }]
-        },
-        token
-      )
-    );
-    assert.equal(first.achievementDiary?.length, 1);
+test('a sync keeps achievementDiary when a later sync sends an empty array', async () => {
+  const first = await syncAll(
+    {
+      username: 'diary-user',
+      achievementDiary: [{ area: 'ARDOUGNE', tier: 'ELITE', complete: true }]
+    },
+    lanToken
+  );
+  assert.equal(first.achievementDiary?.length, 1);
 
-    const second = await acceptLeaguesSync(
-      fakeSyncReq({ username: 'diary-user', achievementDiary: [] }, token)
-    );
-    assert.equal(second.achievementDiary?.length, 1);
-  });
+  const second = await syncAll(
+    { username: 'diary-user', achievementDiary: [] }, lanToken
+  );
+  assert.equal(second.achievementDiary?.length, 1);
 });
 
-test('acceptLeaguesSync keeps combatAchievements when a later sync omits them', async () => {
-  await withLanMode(async (token) => {
-    const first = await acceptLeaguesSync(
-      fakeSyncReq(
-        {
-          username: 'ca-user',
-          combatAchievements: {
-            points: 50,
-            tasks: [{ task: 'ABYSSALSIRE_KILLCOUNT_1', complete: true }]
-          }
-        },
-        token
-      )
-    );
-    assert.equal(first.combatAchievements?.points, 50);
+test('a sync keeps combatAchievements when a later sync omits them', async () => {
+  const first = await syncAll(
+    {
+      username: 'ca-user',
+      combatAchievements: {
+        points: 50,
+        tasks: [{ task: 'ABYSSALSIRE_KILLCOUNT_1', complete: true }]
+      }
+    },
+    lanToken
+  );
+  assert.equal(first.combatAchievements?.points, 50);
 
-    const second = await acceptLeaguesSync(
-      fakeSyncReq(
-        { username: 'ca-user', quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }] },
-        token
-      )
-    );
-    assert.equal(second.combatAchievements?.points, 50);
-    assert.equal(second.combatAchievements?.tasks.length, 1);
-  });
+  const second = await syncAll(
+    { username: 'ca-user', quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }] },
+    lanToken
+  );
+  assert.equal(second.combatAchievements?.points, 50);
+  assert.equal(second.combatAchievements?.tasks.length, 1);
 });
 
-test('acceptLeaguesSync serializes concurrent writes for the same player', async () => {
-  await withLanMode(async (token) => {
-    const [first, second] = await Promise.all([
-      acceptLeaguesSync(
-        fakeSyncReq(
-          {
-            username: 'concurrent-user',
-            completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
-          },
-          token
-        )
-      ),
-      acceptLeaguesSync(
-        fakeSyncReq(
-          {
-            username: 'concurrent-user',
-            quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }]
-          },
-          token
-        )
-      )
-    ]);
+test('a sync serializes concurrent writes for the same player', async () => {
+  const [first, second] = await Promise.all([
+    syncAll(
+      {
+        username: 'concurrent-user',
+        completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
+      },
+      lanToken
+    ),
+    syncAll(
+      {
+        username: 'concurrent-user',
+        quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }]
+      },
+      lanToken
+    )
+  ]);
 
-    assert.ok(first.completedTasks?.length === 1 || second.completedTasks?.length === 1);
-    assert.ok(first.quests?.length === 1 || second.quests?.length === 1);
+  assert.ok(first.completedTasks?.length === 1 || second.completedTasks?.length === 1);
+  assert.ok(first.quests?.length === 1 || second.quests?.length === 1);
 
-    const finalState = await loadLeaguesSync('concurrent-user');
-    assert.equal(finalState?.completedTasks?.length, 1);
-    assert.equal(finalState?.quests?.length, 1);
-  });
+  const finalState = await store.read('concurrent-user');
+  assert.equal(finalState?.completedTasks?.length, 1);
+  assert.equal(finalState?.quests?.length, 1);
 });
 
 test('parsePayload rejects unexpected section keys', () => {
@@ -371,182 +273,101 @@ test('parsePayload accepts a quests-only body for the quests section', () => {
   assert.equal(result.completedTasks, undefined);
 });
 
-test('acceptSectionSync merges only the requested section', async () => {
-  await withLanMode(async (token) => {
-    await acceptSectionSync(
-      fakeSectionSyncReq(
-        {
-          username: 'section-user',
-          completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
-        },
-        token
-      ),
-      'completedTasks'
-    );
+test('a section sync merges only the requested section', async () => {
+  await syncSection(
+    {
+      username: 'section-user',
+      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
+    },
+    lanToken,
+    'completedTasks'
+  );
 
-    const second = await acceptSectionSync(
-      fakeSectionSyncReq(
-        {
-          username: 'section-user',
-          quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }]
-        },
-        token
-      ),
-      'quests'
-    );
+  const second = await syncSection(
+    {
+      username: 'section-user',
+      quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }]
+    },
+    lanToken,
+    'quests'
+  );
 
-    assert.equal(second.completedTasks?.length, 1);
-    assert.equal(second.completedTasks?.[0]?.taskId, 't1');
-    assert.equal(second.quests?.length, 1);
-  });
+  assert.equal(second.completedTasks?.length, 1);
+  assert.equal(second.completedTasks?.[0]?.taskId, 't1');
+  assert.equal(second.quests?.length, 1);
 });
 
-test('acceptSectionSync keeps completedTasks when tasks sync omits them after reinstall', async () => {
-  await withLanMode(async (token) => {
-    await acceptSectionSync(
-      fakeSectionSyncReq(
-        {
-          username: 'section-empty-user',
-          completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
-        },
-        token
-      ),
-      'completedTasks'
-    );
+test('a section sync keeps completedTasks when tasks sync omits them after reinstall', async () => {
+  await syncSection(
+    {
+      username: 'section-empty-user',
+      completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }]
+    },
+    lanToken,
+    'completedTasks'
+  );
 
-    const second = await acceptSectionSync(
-      fakeSectionSyncReq({ username: 'section-empty-user', completedTasks: [] }, token),
-      'completedTasks'
-    );
+  const second = await syncSection(
+    { username: 'section-empty-user', completedTasks: [] }, lanToken,
+    'completedTasks'
+  );
 
-    assert.equal(second.completedTasks?.length, 1);
-    assert.equal(second.completedTasks?.[0]?.taskId, 't1');
-  });
+  assert.equal(second.completedTasks?.length, 1);
+  assert.equal(second.completedTasks?.[0]?.taskId, 't1');
 });
 
-test('requirePlayerDataAuth is a no-op when no auth mode is configured', async () => {
-  const savedJwt = process.env.JWT_SECRET;
-  const savedLan = process.env.LAN_MODE;
-  delete process.env.JWT_SECRET;
-  delete process.env.LAN_MODE;
-  try {
-    await requirePlayerDataAuth(fakeReq(undefined));
-  } finally {
-    if (savedJwt === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = savedJwt;
-    if (savedLan === undefined) delete process.env.LAN_MODE;
-    else process.env.LAN_MODE = savedLan;
-  }
+test('a LAN token sync ignores accountHash and does not require it', async () => {
+  const without = await syncAll(
+    { username: 'LanUser', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] }, lanToken,
+  );
+  assert.equal(without.username, 'lanuser');
+  const withHash = await syncAll(
+    { username: 'LanUser2', accountHash: '111', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] },
+    lanToken,
+  );
+  assert.equal(withHash.username, 'lanuser2');
 });
 
-test('assertAllowedUsername forbids names outside SYNC_ALLOWED_USERS', () => {
-  const saved = process.env.SYNC_ALLOWED_USERS;
-  process.env.SYNC_ALLOWED_USERS = 'zezima, other';
-  const req = { auth: { scope: 'all' as const } };
-  try {
-    assert.doesNotThrow(() => assertAllowedUsername(req as Parameters<typeof assertAllowedUsername>[0], 'Zezima'));
-    assert.throws(() => assertAllowedUsername(req as Parameters<typeof assertAllowedUsername>[0], 'not-on-list'), /Forbidden/);
-  } finally {
-    if (saved === undefined) delete process.env.SYNC_ALLOWED_USERS;
-    else process.env.SYNC_ALLOWED_USERS = saved;
-  }
+test('a sync with a bad token is refused before its body is read', async () => {
+  await assert.rejects(() => syncAll(null, 'not-a-token'), { statusCode: 401, message: 'Unauthorized' });
+  await assert.rejects(() => syncAll(null, lanToken), { statusCode: 400, message: 'Invalid JSON body' });
 });
 
-test('JWT sync auto-claims an RSN and alts on the same accountHash', async () => {
-  const usersTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-sync-jwt-test-'));
-  const savedUsers = process.env.USERS_DATA_DIR;
-  const savedJwt = process.env.JWT_SECRET;
-  const savedLan = process.env.LAN_MODE;
-  process.env.USERS_DATA_DIR = usersTmp;
-  process.env.JWT_SECRET = 'sync-jwt-secret';
-  delete process.env.LAN_MODE;
-  try {
-    const { registerUser } = await import('./users.js');
-    const { mintApiToken } = await import('./auth.js');
-    const user = await registerUser('sync-jwt', 'password-123', SECURITY_QUESTIONS[0], 'rex');
-    const token = await mintApiToken(user.id);
-    const hash = '123456789012345';
+test('an account token syncs the players it claims, and only with its account hash', async () => {
+  const access = openPlayerAccess(readSettings({ JWT_SECRET: SECRET, USERS_DATA_DIR: usersTmp }), users.records, []);
+  const user = await users.registerUser('sync-jwt', 'password-123', QUESTION, 'rex');
+  const other = await users.registerUser('other-sync-jwt', 'password-123', QUESTION, 'rex');
+  const token = await mintAccountToken(SECRET, user.id, user.tokenVersion);
+  const otherToken = await mintAccountToken(SECRET, other.id, other.tokenVersion);
+  const completedTasks = [{ taskId: 't1', completedAt: '2024-01-01' }];
+  const sync = (body: unknown, as: string): Promise<SyncedData> => acceptSync(store, access, as, body);
 
-    await assert.rejects(
-      () =>
-        acceptLeaguesSync(
-          fakeSyncReq({ username: 'MainRsn', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] }, token),
-        ),
-      /accountHash/,
-    );
+  await assert.rejects(() => sync({ username: 'MainRsn', completedTasks }, token), /accountHash/);
+  await assert.rejects(() => sync({ username: 'MainRsn', accountHash: 42, completedTasks }, token), /accountHash/);
+  assert.equal(await store.read('mainrsn'), null);
 
-    const first = await acceptLeaguesSync(
-      fakeSyncReq(
-        { username: 'MainRsn', accountHash: hash, completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] },
-        token,
-      ),
-    );
-    assert.equal(first.completedTasks?.length, 1);
+  const first = await sync({ username: 'MainRsn', accountHash: '123456789012345', completedTasks }, token);
+  assert.equal(first.completedTasks?.length, 1);
+  assert.equal((await sync({ username: 'AltRsn', accountHash: '123456789012345', completedTasks }, token)).username, 'altrsn');
+  assert.equal((await sync({ username: 'Third', accountHash: '999', completedTasks }, token)).username, 'third');
 
-    const alt = await acceptLeaguesSync(
-      fakeSyncReq(
-        { username: 'AltRsn', accountHash: hash, completedTasks: [{ taskId: 't2', completedAt: '2024-01-02' }] },
-        token,
-      ),
-    );
-    assert.equal(alt.username, 'altrsn');
-
-    const other = await registerUser('other-sync-jwt', 'password-123', SECURITY_QUESTIONS[0], 'rex');
-    const otherToken = await mintApiToken(other.id);
-    await assert.rejects(
-      () =>
-        acceptLeaguesSync(
-          fakeSyncReq(
-            { username: 'Stolen', accountHash: hash, completedTasks: [{ taskId: 't3', completedAt: '2024-01-03' }] },
-            otherToken,
-          ),
-        ),
-      /Jagex account/,
-    );
-    await assert.rejects(
-      () =>
-        acceptLeaguesSync(
-          fakeSyncReq(
-            { username: 'MainRsn', accountHash: '999', completedTasks: [{ taskId: 't3', completedAt: '2024-01-03' }] },
-            otherToken,
-          ),
-        ),
-      /claimed by another account/,
-    );
-    await assert.rejects(
-      () =>
-        acceptLeaguesSync(
-          fakeSyncReq(
-            { username: 'Third', accountHash: '999', completedTasks: [{ taskId: 't3', completedAt: '2024-01-03' }] },
-            token,
-          ),
-        ),
-      /different Jagex account/,
-    );
-  } finally {
-    await fs.rm(usersTmp, { recursive: true, force: true });
-    if (savedUsers === undefined) delete process.env.USERS_DATA_DIR;
-    else process.env.USERS_DATA_DIR = savedUsers;
-    if (savedJwt === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = savedJwt;
-    if (savedLan === undefined) delete process.env.LAN_MODE;
-    else process.env.LAN_MODE = savedLan;
-  }
+  await assert.rejects(() => sync({ username: 'Stolen', accountHash: '123456789012345', completedTasks }, otherToken), /Jagex account/);
+  await assert.rejects(() => sync({ username: 'MainRsn', accountHash: '555', completedTasks }, otherToken),
+    /claimed by another account/);
+  assert.equal(await store.read('stolen'), null);
 });
 
-test('LAN wildcard sync ignores accountHash and does not require it', async () => {
-  await withLanMode(async (token) => {
-    const without = await acceptLeaguesSync(
-      fakeSyncReq({ username: 'LanUser', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] }, token),
-    );
-    assert.equal(without.username, 'lanuser');
-    const withHash = await acceptLeaguesSync(
-      fakeSyncReq(
-        { username: 'LanUser2', accountHash: '111', completedTasks: [{ taskId: 't1', completedAt: '2024-01-01' }] },
-        token,
-      ),
-    );
-    assert.equal(withHash.username, 'lanuser2');
+test('a section reads 404 until it is synced, and a section synced empty reads as empty', async () => {
+  const never = { statusCode: 404, message: 'No synced combat achievement data for this player.' };
+  await assert.rejects(() => readSection(store, 'combatAchievements', 'Skiller'), never);
+
+  await syncAll({ username: 'Skiller', syncedAt: 'now', quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }] }, lanToken);
+  await assert.rejects(() => readSection(store, 'combatAchievements', 'Skiller'), never);
+
+  await syncSection({ username: 'Skiller', syncedAt: 'later', combatAchievements: { points: 0, tasks: [] } }, lanToken,
+    'combatAchievements');
+  assert.deepEqual(await readSection(store, 'combatAchievements', 'Skiller'), {
+    username: 'skiller', syncedAt: 'later', summary: { points: 0, complete: 0, total: 0 }, groups: [], tasks: [],
   });
 });
 
@@ -557,23 +378,18 @@ test('a stored section that no longer parses is dropped instead of blocking read
     quests: [{ id: 1, name: "Cook's Assistant", state: 'SOME_NEW_STATE' }],
     achievementDiary: [{ area: 'LUMBRIDGE_DRAYNOR', tier: 'EASY', complete: true }],
   }));
-  const stored = await loadLeaguesSync('stale');
+  const stored = await store.read('stale');
   assert.equal(stored?.quests, undefined);
   assert.equal(stored?.achievementDiary?.length, 1);
-  await withLanMode(async (token) => {
-    const merged = await acceptSectionSync(
-      fakeSectionSyncReq({ username: 'stale', quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }] }, token),
-      'quests',
-    );
-    assert.equal(merged.quests?.length, 1);
-  });
+  const merged = await syncSection(
+    { username: 'stale', quests: [{ id: 1, name: "Cook's Assistant", state: 'FINISHED' }] }, lanToken,
+    'quests',
+  );
+  assert.equal(merged.quests?.length, 1);
 });
 
 test('golden sync-payload.json parses as a full snapshot', async () => {
-  const { readFileSync } = await import('node:fs');
-  const { fileURLToPath } = await import('node:url');
-  const fixturePath = fileURLToPath(new URL('../../src/lib/fixtures/sync-payload.json', import.meta.url));
-  const body = JSON.parse(readFileSync(fixturePath, 'utf8'));
+  const body = JSON.parse(readFileSync(new URL('../../src/lib/fixtures/sync-payload.json', import.meta.url), 'utf8'));
   const parsed = parsePayload(body);
   assert.equal(parsed.username, 'testrsn');
   assert.equal(parsed.completedTasks?.length, 1);

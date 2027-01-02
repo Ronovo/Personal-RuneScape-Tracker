@@ -1,21 +1,25 @@
-import { httpError } from './errors.js';
-import { loadLeaguesSync } from './sync.js';
-import type { LeaguesSyncPayload, SyncSection } from './sync.js';
+/** What every player's synced file carries beside its sections. */
+export interface SyncedHeader {
+  username: string;
+  syncedAt: string;
+}
 
 /**
- * A player's synced file and one section of it, or a 404 with emptyMessage when the player never synced it,
- * it is an empty list, or isEmpty says the snapshot holds nothing.
+ * One part of a player's synced data: how the plugin sends it, how it is kept, and how its tab gets it.
+ * Stored is the shape it is sent and kept in, View the shape the page is given.
  */
-export async function requireSyncedSection<K extends SyncSection>(
-  username: string,
-  key: K,
-  emptyMessage: string,
-  isEmpty: (section: NonNullable<LeaguesSyncPayload[K]>) => boolean = () => false,
-): Promise<{ stored: LeaguesSyncPayload; section: NonNullable<LeaguesSyncPayload[K]> }> {
-  const stored = await loadLeaguesSync(username);
-  const section = stored?.[key];
-  if (section == null || (Array.isArray(section) && section.length === 0) || isEmpty(section)) {
-    throw httpError(emptyMessage, 404);
-  }
-  return { stored: stored!, section };
+export interface Section<Stored, View extends SyncedHeader = SyncedHeader> {
+  /** Reads the section from a sync body or a stored file, and throws a 400 for anything else. */
+  parse: (value: unknown) => Stored;
+  /** The 404 text for a player who never synced this section. */
+  notSynced: string;
+  view: (section: Stored, file: SyncedHeader) => View;
+  /** Where the plugin posts this section alone. */
+  syncPath: string;
+  /** Where the page reads it. Has a :username parameter. */
+  readPath: string;
+}
+
+export function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
 }

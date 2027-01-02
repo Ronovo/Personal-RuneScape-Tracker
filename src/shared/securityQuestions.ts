@@ -1,5 +1,7 @@
-// Security questions for password resets. The same 30 questions are in every
-// portfolio app.
+// Security questions for password resets: the questions and answer rules of ronovo_portfolio_auth 2.0.0, held
+// to the package by accountRules.test.ts like the sign-up rules.
+
+import { characters, splitWords } from './accountRules.js';
 
 export const SECURITY_QUESTIONS: readonly string[] = [
   "What is your favorite movie?",
@@ -38,5 +40,17 @@ export const MAX_SECURITY_ANSWER = 100;
 
 /** Answers match ignoring capitals and extra spaces. */
 export function normalizeAnswer(answer: string): string {
-  return answer.toLowerCase().split(/\s+/).filter(Boolean).join(' ');
+  return splitWords(answer.toLowerCase()).join(' ');
+}
+
+/** What is wrong with a question and answer being set, or null when they are fine. */
+export function answerProblem(question: unknown, answer: unknown): 'question' | 'empty' | 'long' | null {
+  if (typeof question !== 'string' || !SECURITY_QUESTIONS.includes(question)) {
+    return 'question';
+  }
+  const kept = typeof answer === 'string' ? normalizeAnswer(answer) : '';
+  if (!kept) {
+    return 'empty';
+  }
+  return characters(kept) > MAX_SECURITY_ANSWER ? 'long' : null;
 }

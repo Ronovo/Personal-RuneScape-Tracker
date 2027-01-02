@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { groupDiaries, summarizeDiaries } from './diaries.js';
-import type { DiaryProgress } from './sync.js';
+import type { DiaryProgress } from './diaries.js';
 
 test('groupDiaries groups tiers by area and applies display aliases', () => {
   const entries: DiaryProgress[] = [

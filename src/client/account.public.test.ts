@@ -119,15 +119,29 @@ test('a forgotten password is reset in two steps, and Back reloads the log in pa
   assert.equal(byId(page, 'resetPasswordRule').textContent, PASSWORD_RULE);
   assert.equal(byId(page, 'resetQuestion').textContent, SECURITY_QUESTIONS[2]);
   assert.equal(byId(page, 'resetAnswerField').hidden, false);
+  assert.equal(byId(page, 'resetConfirmField').hidden, false);
   assert.equal(byId<HTMLInputElement>(page, 'resetUsername').readOnly, true);
   assert.equal(byId(page, 'resetSubmitBtn').textContent, 'Reset password');
 
-  fill(page, { resetAnswer: 'Smith', resetPassword: 'new password' });
+  fill(page, { resetAnswer: 'Smith', resetPassword: 'new password', resetConfirm: 'new pasword' });
+  await submit(page, 'resetForm');
+  assert.deepEqual(message(page), { text: 'Passwords do not match', error: true, hidden: false });
+  assert.equal(page.requests.some((r) => r.url === '/api/auth/reset-password'), false);
+
+  fill(page, { resetConfirm: 'new password' });
   await submit(page, 'resetForm');
   assert.deepEqual(page.requests.find((r) => r.url === '/api/auth/reset-password')?.body,
     { username: 'pilot', answer: 'Smith', password: 'new password' });
   assert.equal(byId(page, 'loginForm').hidden, false);
   assert.deepEqual(message(page), { text: 'Password changed. Log in with your new password.', error: false, hidden: false });
+
+  click(page, 'forgotLink');
+  assert.equal(byId(page, 'resetAnswerField').hidden, true, 'the reset form opens on its first step again');
+  assert.deepEqual(
+    ['resetUsername', 'resetAnswer', 'resetPassword', 'resetConfirm'].map((id) => byId<HTMLInputElement>(page, id).value),
+    ['', '', '', '']);
+  assert.equal(byId<HTMLInputElement>(page, 'resetUsername').readOnly, false);
+  assert.equal(byId(page, 'resetSubmitBtn').textContent, 'Next');
 
   click(page, 'resetBackBtn');
   assert.equal(page.navigations.length, 1);

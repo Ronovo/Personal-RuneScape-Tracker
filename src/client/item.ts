@@ -2,13 +2,13 @@
 
 import './chrome.js';
 import {
-  fmt, fmtGp, fmtPct, pctClass, fmtAgoSince, agoClass, escapeHtml, fetchJson,
-  errorMessage, safeJsonParse, el, storageGet, storageSet, latestRequest
+  fmt, fmtGp, fmtPct, pctClass, fmtAgoSince, agoClass, escapeHtml,
+  safeJsonParse, el, storageGet, storageSet, latestRequest
 } from './format.js';
+import { loadPageData } from './pageLoad.js';
 import { render as renderChart } from './chart.js';
 import { PRICE_RANGES } from '../shared/types.js';
 import type { ItemDetail, PriceRange } from '../shared/types.js';
-import type { ApiErrorBody } from '../shared/api.js';
 
 const statusEl = el('status');
 const resultEl = el('result');
@@ -171,21 +171,17 @@ async function load(): Promise<void> {
     return;
   }
 
-  statusEl.textContent = 'Loading...';
-  statusEl.classList.remove('error');
-  try {
-    const { ok, data } = await fetchJson<ItemDetail & ApiErrorBody>(`/api/ge/item/${id}?range=${range}`);
-    if (!isCurrent()) return;
-    if (!ok) throw new Error(data.error || 'Failed to load item');
-
-    setCached(id, range, data);
-    statusEl.textContent = '';
-    render(data);
-  } catch (err) {
-    if (!isCurrent()) return;
-    statusEl.textContent = errorMessage(err, 'Failed to load item');
-    statusEl.classList.add('error');
-  }
+  await loadPageData<ItemDetail>({
+    url: `/api/ge/item/${id}?range=${range}`,
+    statusEl,
+    isCurrent,
+    loadingText: 'Loading...',
+    errorText: 'Failed to load item',
+    render: (data) => {
+      setCached(id, range, data);
+      render(data);
+    },
+  });
 }
 
 rangeToggle.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {

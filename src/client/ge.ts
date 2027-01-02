@@ -1,13 +1,15 @@
 // Grand Exchange movers grid + item search.
 
 import {
-  fmtGp, fmtPct, fmtGpShort, pctClass, escapeHtml, fetchJson, errorMessage, el, latestRequest
+  fmtGp, fmtPct, fmtGpShort, pctClass, escapeHtml, el, latestRequest
 } from './format.js';
+import { loadPageData } from './pageLoad.js';
 import { createFilterRow, flipSortDir, sortDirLabel } from './filterRow.js';
 import { MOBILE_MQ } from './chrome.js';
 import { mountF2pToggle } from './f2pToggle.js';
+import { MOVERS_DEFAULTS, moversQueryString, readMoversQuery } from '../shared/moversQuery.js';
+import { sortDir } from '../shared/queryValues.js';
 import type { MoverItem, MoversResult, SearchResult, GeView, SortDir } from '../shared/types.js';
-import type { ApiErrorBody } from '../shared/api.js';
 
 const statusEl = el('status');
 const gridEl = el('grid');
@@ -53,14 +55,14 @@ type GeSavedState = { sortDir: SortDir; view: GeView };
 
 // What Reset restores, and what the page opens with the first time.
 const DEFAULTS: GeFilters = {
-  minVolume: '500',
-  minPrice: '50',
+  minVolume: String(MOVERS_DEFAULTS.minVolume),
+  minPrice: String(MOVERS_DEFAULTS.minPrice),
   maxPrice: '',
-  sort: 'pctChange',
-  membersOnly: 'all',
+  sort: MOVERS_DEFAULTS.sort,
+  membersOnly: MOVERS_DEFAULTS.membersOnly,
   maxAgeMinutes: '',
-  hideStale: false,
-  gridSize: '25'
+  hideStale: MOVERS_DEFAULTS.hideStale,
+  gridSize: String(MOVERS_DEFAULTS.limit)
 };
 
 const filters = createFilterRow<GeFilters>(FILTERS_KEY, [
@@ -92,13 +94,11 @@ function updateSortUi(): void {
 
 // The default and sizes saved on the other layout land on this layout's
 // equivalent; a saved size that is no size at all gets the default.
-function applyFiltersToForm(values: Partial<GeFilters>, sortDir?: SortDir): void {
+function applyFiltersToForm(values: Partial<GeFilters>, savedSortDir?: SortDir): void {
   const wanted = mapGridSize(Number(values.gridSize ?? DEFAULTS.gridSize));
   const gridSize = gridSizeChoices().includes(wanted) ? wanted : mapGridSize(Number(DEFAULTS.gridSize));
   filters.apply({ ...values, gridSize: String(gridSize) });
-  state.sortDir = sortDir === 'asc' || sortDir === 'desc'
-    ? sortDir
-    : defaultSortDir(sortByEl.value, state.view);
+  state.sortDir = sortDir(savedSortDir, defaultSortDir(sortByEl.value, state.view));
   updateSortUi();
 }
 
@@ -179,8 +179,7 @@ function itemCell(item: MoverItem | SearchResult): string {
       </a>
       <span class="price">${priceHtml}</span>
       ${pctHtml}
-      /* c8 ignore next - the meta line always has the daily volume in it */
-      ${metaBits.length ? `<span class="meta">${metaBits.join(' · ')}</span>` : ''}
+      <span class="meta">${metaBits.join(' · ')}</span>
       <a class="flip-link" href="flip.html?ids=${item.id}&amp;from=ge">Flip</a>
     </div>`;
 }
@@ -191,19 +190,16 @@ function renderGrid(items: (MoverItem | SearchResult)[]): void {
     : '<p class="status">No items match.</p>';
 }
 
-// Builds the movers query from the filter row. Empty max-price is omitted so
-// the server treats it as "no cap" rather than 0. Pure: saving the row is
-// loadMovers' job, not something a query builder should do on the side.
-function filterQuery(): URLSearchParams {
-  const { minVolume, minPrice, maxPrice, maxAgeMinutes, membersOnly, sort, hideStale } = filters.read();
-  const params = new URLSearchParams({
-    minVolume, minPrice, membersOnly, sort, sortDir: state.sortDir, hideStale: hideStale ? '1' : '0',
-    limit: String(currentGridSize()), view: state.view
+function filterQuery(): string {
+  const { hideStale, ...fields } = filters.read();
+  return moversQueryString({
+    ...readMoversQuery(fields),
+    hideStale,
+    sortDir: state.sortDir,
+    limit: currentGridSize(),
+    view: state.view,
+    seed: state.randomSeed,
   });
-  if (state.view === 'random') params.set('seed', state.randomSeed);
-  if (maxPrice) params.set('maxPrice', maxPrice);
-  if (maxAgeMinutes) params.set('maxAgeMinutes', maxAgeMinutes);
-  return params;
 }
 
 function viewTitle(view: GeView): string {
@@ -218,24 +214,17 @@ async function loadMovers(): Promise<void> {
   persistFilters();
   gridTitleEl.textContent = viewTitle(state.view);
   syncSortAvailability();
-  statusEl.textContent = 'Loading...';
-  statusEl.classList.remove('error');
 
-  try {
-    const { ok, data } = await fetchJson<MoversResult & ApiErrorBody>(`/api/ge/movers?${filterQuery()}`);
-    if (!isCurrent()) return;
-    if (!ok) throw new Error(data.error || 'Failed to load movers');
-
-    const items = (state.view === 'risers' || state.view === 'fallers'
-      ? data[state.view]
-      : data.items) ?? [];
-    renderGrid(items);
-    statusEl.textContent = '';
-  } catch (err) {
-    if (!isCurrent()) return;
-    statusEl.textContent = errorMessage(err, 'Failed to load movers');
-    statusEl.classList.add('error');
-  }
+  await loadPageData<MoversResult>({
+    url: `/api/ge/movers?${filterQuery()}`,
+    statusEl,
+    isCurrent,
+    loadingText: 'Loading...',
+    errorText: 'Failed to load movers',
+    render: (data) => {
+      renderGrid((isSpecialView(state.view) ? data.items : data[state.view]) ?? []);
+    },
+  });
 }
 
 // Name search replaces the movers grid until the box is cleared.
@@ -243,22 +232,16 @@ async function loadSearch(query: string): Promise<void> {
   const isCurrent = startGridLoad();
   gridTitleEl.textContent = f2p.isF2p() ? `Search: "${query}" · F2P` : `Search: "${query}"`;
   syncSortAvailability();
-  statusEl.textContent = 'Searching...';
-  statusEl.classList.remove('error');
 
-  try {
-    const params = new URLSearchParams({ q: query, membersOnly: membersOnlyEl.value, limit: String(currentGridSize()) });
-    const { ok, data: body } = await fetchJson<SearchResult[] | ApiErrorBody>(`/api/ge/search?${params}`);
-    if (!isCurrent()) return;
-    if (!ok) throw new Error((body as ApiErrorBody).error || 'Search failed');
-
-    renderGrid(body as SearchResult[]);
-    statusEl.textContent = '';
-  } catch (err) {
-    if (!isCurrent()) return;
-    statusEl.textContent = errorMessage(err, 'Search failed');
-    statusEl.classList.add('error');
-  }
+  const params = new URLSearchParams({ q: query, membersOnly: membersOnlyEl.value, limit: String(currentGridSize()) });
+  await loadPageData<Array<SearchResult>>({
+    url: `/api/ge/search?${params}`,
+    statusEl,
+    isCurrent,
+    loadingText: 'Searching...',
+    errorText: 'Search failed',
+    render: renderGrid,
+  });
 }
 
 // Makes a view current without any of the "you just clicked this" behaviour, so
@@ -296,7 +279,7 @@ function isSearching(): boolean {
   return searchInput.value.trim().length > 0;
 }
 
-function isSpecialView(view: GeView): boolean {
+function isSpecialView(view: GeView): view is 'volume' | 'random' {
   return view !== 'risers' && view !== 'fallers';
 }
 

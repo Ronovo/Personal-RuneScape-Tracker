@@ -1,17 +1,14 @@
-// Shared upstream-fetch plumbing: the User-Agent header every outbound call
-// needs, a timeout, and the small TTL caches used by hiscores.ts and prices.ts.
-
-// The OSRS Wiki API etiquette asks callers to identify the app with a contact
-// method. Defaults to the project repo; a deployer can point it at their own
-// contact via WIKI_API_CONTACT.
-const CONTACT = process.env.WIKI_API_CONTACT?.trim()
-  || 'https://github.com/Ronovo/Personal-RuneScape-Tracker';
-const USER_AGENT = `osrs-tracker (+${CONTACT})`;
-
 const FETCH_TIMEOUT_MS = 15_000;
 
-export function fetchWithUserAgent(url: string): Promise<Response> {
-  return fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+export type UpstreamFetch = (url: string) => Promise<Response>;
+
+/**
+ * A fetch for the upstream APIs. The OSRS Wiki API etiquette asks callers to identify the app with a contact
+ * method, which goes out in the User-Agent of every call.
+ */
+export function upstreamFetch(contact: string): UpstreamFetch {
+  const headers = { 'User-Agent': `osrs-tracker (+${contact})` };
+  return (url) => fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 }
 
 /** An image on the OSRS Wiki, by its file name. */
@@ -39,17 +36,15 @@ export async function cachedByKey<T>(
   return data;
 }
 
-// Same TTL idiom for a single module-level cache slot (no key) - mapping,
-// movers, latest, day, and flip-rows caches in prices.ts all just hold one
-// value at a time.
-export function makeCacheSlot<T>(ttlMs: number): { get(): T | null; set(data: T): void } {
+/** One value, fetched again once it is older than ttlMs. */
+export function makeCacheSlot<T>(ttlMs: number, fetcher: () => Promise<T>): () => Promise<T> {
   let entry: { at: number; data: T } | null = null;
-  return {
-    get(): T | null {
-      return entry && Date.now() - entry.at < ttlMs ? entry.data : null;
-    },
-    set(data: T): void {
-      entry = { at: Date.now(), data };
+  return async () => {
+    if (entry && Date.now() - entry.at < ttlMs) {
+      return entry.data;
     }
+    const data = await fetcher();
+    entry = { at: Date.now(), data };
+    return data;
   };
 }

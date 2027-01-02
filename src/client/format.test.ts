@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  agoClass, errorMessage, escapeHtml, fetchJson, fmt, fmtAgo, fmtAgoSince, fmtGpShort, fmtSyncedAt, fmtTime,
+  agoClass, errorMessage, escapeHtml, fmt, fmtAgo, fmtAgoSince, fmtGpShort, fmtSyncedAt, fmtTime,
   safeJsonParse, storageGet, storageRemove, storageSet,
 } from './format.js';
 
@@ -125,16 +125,4 @@ test('the storage helpers read and write the store they name', () => {
 test('errorMessage uses the fallback for anything thrown that is not an Error', () => {
   assert.equal(errorMessage(new Error('Boom'), 'Failed'), 'Boom');
   assert.equal(errorMessage('Boom', 'Failed'), 'Failed');
-});
-
-test('a reply with no content type is not read as JSON', async () => {
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(null, { status: 204 });
-  Object.assign(globalThis, { localStorage: { getItem: () => null } });
-  try {
-    await assert.rejects(fetchJson('/api/anything'), /Server returned HTML instead of JSON/);
-  } finally {
-    globalThis.fetch = realFetch;
-    delete (globalThis as { localStorage?: unknown }).localStorage;
-  }
 });

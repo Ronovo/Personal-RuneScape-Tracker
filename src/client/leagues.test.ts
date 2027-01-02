@@ -93,6 +93,16 @@ test('a name that has never synced gets the setup steps', async () => {
   assert.equal(byId(page, 'status').textContent, '');
 });
 
+test('a sync with no completed tasks shows zero, not the setup steps', async () => {
+  const page = await open({ 'GET /api/leagues/fresh': { body: { ...DATA, completedTasks: [] } } });
+  await update(page, 'fresh');
+  assert.equal(byId(page, 'syncHelp').hidden, true);
+  assert.equal(byId(page, 'result').hidden, false);
+  assert.equal(byId(page, 'completedCount').textContent, '0');
+  assert.equal(byId(page, 'taskList').textContent?.trim(), 'Synced, with no completed tasks.');
+  assert.equal(byId(page, 'status').textContent, '');
+});
+
 test('a failed update says why', async () => {
   const page = await open({ 'GET /api/leagues/zezima': { status: 500, body: { error: 'Disk full' } } });
   await update(page, 'zezima');

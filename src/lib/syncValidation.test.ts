@@ -1,25 +1,16 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
+import { readBody } from './jsonStore.js';
+import { openSyncStore, parsePayload } from './sync.js';
+import { tempDir } from './testApp.test.js';
 
-// SYNC_DIR is read when sync.js loads, so it is set before the dynamic import.
-const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-sync-validation-test-'));
-process.env.SYNC_DATA_DIR = tmpDir;
-
-const { assertAllowedUsername, parsePayload, loadLeaguesSync, saveLeaguesSync } = await import('./sync.js');
-
-after(async () => {
-  await fs.rm(tmpDir, { recursive: true, force: true });
-});
+const store = openSyncStore(await tempDir());
 
 const item = { id: 1, name: 'Bronze dagger', count: 1 };
 const category = { key: 'dagger', name: 'Daggers', items: [item] };
 const group = { group: 'Other', categories: [category] };
 
-const rejected: [string, unknown, string][] = [
-  ['a body that is not an object', null, 'Invalid JSON body'],
+const rejected: [string, Readonly<Record<string, unknown>>, string][] = [
   ['a blank username', { username: '  ' }, 'Missing or invalid username'],
   ['completed tasks that are not objects', { username: 'a', completedTasks: [null] }, 'Invalid completedTasks entry'],
   ['an unknown task source', { username: 'a', completedTasks: [{ taskId: 't', completedAt: 'x', source: 'GUESS' }] },
@@ -51,7 +42,7 @@ const rejected: [string, unknown, string][] = [
     [{ ...item, id: 'one' }, 'Invalid collectionLog item id'],
     [{ ...item, name: '' }, 'Invalid collectionLog item name'],
     [{ ...item, count: 'many' }, 'Invalid collectionLog item count'],
-  ] as const).map(([bad, message]): [string, unknown, string] => [
+  ] as const).map(([bad, message]): [string, Readonly<Record<string, unknown>>, string] => [
     `an item like ${JSON.stringify(bad)}`,
     { username: 'a', collectionLog: { groups: [{ ...group, categories: [{ ...category, items: [bad] }] }] } },
     message,
@@ -80,6 +71,12 @@ for (const [what, body, message] of rejected) {
   });
 }
 
+test('a body that is not an object is refused', () => {
+  for (const body of [null, [], 'text', 7]) {
+    assert.throws(() => readBody(body), { message: 'Invalid JSON body', statusCode: 400 });
+  }
+});
+
 test('a collection log without totals counts its own items', () => {
   const log = { groups: [{ ...group, categories: [{ ...category, items: [item, { ...item, id: 2, count: 0 }] }] }] };
   const parsed = parsePayload({ username: 'a', collectionLog: log }).collectionLog;
@@ -92,15 +89,7 @@ test('a sync time that is not text is left blank', () => {
 });
 
 test('a stored file with a sync time that is not text loads with a blank time', async () => {
-  await saveLeaguesSync({ username: 'odd-time', syncedAt: 42 as unknown as string });
-  assert.equal((await loadLeaguesSync('odd-time'))?.syncedAt, '');
+  await store.write('odd-time', { username: 'odd-time', syncedAt: 42 as unknown as string });
+  assert.equal((await store.read('odd-time'))?.syncedAt, '');
 });
 
-test('an account token may only sync the names it has claimed', () => {
-  const req = { auth: { scope: 'user' as const, rsns: ['zezima'] } } as Parameters<typeof assertAllowedUsername>[0];
-  assert.doesNotThrow(() => assertAllowedUsername(req, 'Zezima'));
-  assert.throws(() => assertAllowedUsername(req, 'Lynx Titan'),
-    { message: 'Forbidden - claim this RSN on your account first', statusCode: 403 });
-  const noClaims = { auth: { scope: 'user' as const } } as Parameters<typeof assertAllowedUsername>[0];
-  assert.throws(() => assertAllowedUsername(noClaims, 'Zezima'), { statusCode: 403 });
-});

@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { byId, click, loadPage, runScript, settle, type Page, type Reply, type Route } from './pageHarness.test.js';
+import { MOVERS_DEFAULTS } from '../shared/moversQuery.js';
 
 const GUEST = { 'GET /api/auth/status': { body: { mode: 'guest', accounts: false } } };
 const DESC = '↓ High to low';
@@ -73,6 +74,19 @@ function sortState(page: Page): { disabled: boolean; title: string; dir: string 
     dir: byId(page, 'sortDirBtn').textContent };
 }
 
+test('the filter row in the page starts on the defaults a movers request gets', () => {
+  const page = loadPage('ge.html', { routes: GUEST });
+  const starts = (id: string): string | null => byId<HTMLInputElement>(page, id).getAttribute('value');
+  assert.equal(starts('minVolume'), String(MOVERS_DEFAULTS.minVolume));
+  assert.equal(starts('minPrice'), String(MOVERS_DEFAULTS.minPrice));
+  assert.equal(starts('maxPrice'), null);
+  assert.equal(byId<HTMLSelectElement>(page, 'membersOnly').value, MOVERS_DEFAULTS.membersOnly);
+  assert.equal(byId<HTMLSelectElement>(page, 'sortBy').value, MOVERS_DEFAULTS.sort);
+  assert.equal(byId<HTMLSelectElement>(page, 'gridSize').value, String(MOVERS_DEFAULTS.limit));
+  assert.equal(byId<HTMLInputElement>(page, 'hideStale').checked, MOVERS_DEFAULTS.hideStale);
+  assert.equal(starts('maxAgeMinutes'), null);
+});
+
 test('the page opens on Rising with the default filters and remembers them', async () => {
   const page = await open();
   assert.deepEqual(queries(page), [DEFAULT_QUERY]);
@@ -98,6 +112,8 @@ test('a card links to its item and the Flip Helper and shows what is known about
   assert.equal(cell.querySelector('.pct')!.className, 'pct up');
   assert.equal(cell.querySelector('.pct')!.textContent, '+11.1% ~24h change');
   assert.equal(cell.querySelector('.meta')!.textContent, `2.5m after tax ${DOT} 25,000 /day`);
+  const looseText = [...cell.childNodes].flatMap((node) => (node.nodeType === 3 && node.textContent?.trim() ? [node.textContent.trim()] : []));
+  assert.deepEqual(looseText, [], 'a card holds its parts and no text of its own');
 });
 
 test('each view asks for its own list and starts from its natural order', async () => {

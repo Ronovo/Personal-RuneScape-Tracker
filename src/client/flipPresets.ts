@@ -29,7 +29,7 @@ export interface FilterValues {
   sortDir?: SortDir;
 }
 
-export const DEFAULTS: FilterValues = {
+export const DEFAULTS: Required<FilterValues> = {
   minVolume: 1000,
   minPrice: 50,
   maxPrice: '',

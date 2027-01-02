@@ -6,7 +6,8 @@
 // against a live account's per-category pages as of 2026-08-19.
 
 import { httpError } from './errors.js';
-import { fetchWithUserAgent, cachedByKey } from './http.js';
+import { cachedByKey } from './http.js';
+import type { UpstreamFetch } from './http.js';
 import { storageKey } from './storageKey.js';
 import type { HiscoresData, ScoredEntry, SkillEntry } from '../shared/api.js';
 
@@ -152,11 +153,11 @@ export function parseHiscoresCsv(text: string, username: string): HiscoresData {
 }
 
 // Jagex index_lite.ws CSV; 60s keyed cache; 404 = unknown player.
-export async function fetchHiscores(username: string): Promise<HiscoresData> {
+export async function fetchHiscores(fetchUpstream: UpstreamFetch, username: string): Promise<HiscoresData> {
   const key = storageKey(username);
   return cachedByKey(cache, key, CACHE_TTL_MS, async () => {
     const url = `https://secure.runescape.com/m=hiscore_oldschool/index_lite.ws?player=${encodeURIComponent(key)}`;
-    const res = await fetchWithUserAgent(url);
+    const res = await fetchUpstream(url);
 
     if (res.status === 404) {
       throw httpError('Player not found', 404);

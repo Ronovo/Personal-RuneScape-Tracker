@@ -5,19 +5,17 @@ import { MAX_SECURITY_ANSWER, SECURITY_QUESTIONS } from '../shared/securityQuest
 import { el, errorMessage, escapeHtml } from './format.js';
 import { syncBankrolls } from './identity.js';
 import {
-  linkPortfolioAccount, loadAuthStatus, loginAccount, newPortfolioAccount, portfolioPending, registerAccount,
-  resetPassword, resetQuestion, wirePortfolioButton, type AuthStatus,
+  linkPortfolioAccount, loginAccount, newPortfolioAccount, portfolioPending, registerAccount,
+  resetPassword, resetQuestion, wirePortfolioButton,
 } from './auth.js';
+import { loadPosture } from './session.js';
 
 function fieldValue(id: string): string {
-  /* c8 ignore next - every field it reads is on the account page */
-  return el<HTMLInputElement | HTMLSelectElement | null>(id)?.value ?? '';
+  return el<HTMLInputElement | HTMLSelectElement>(id).value;
 }
 
 function showMessage(text: string, isError = false): void {
-  const message = el<HTMLElement | null>('accountMessage');
-  /* c8 ignore next - the account page always has its message line */
-  if (!message) return;
+  const message = el('accountMessage');
   message.hidden = !text;
   message.textContent = text;
   message.classList.toggle('error', isError);
@@ -38,7 +36,6 @@ function fillRules(): void {
   for (const note of document.querySelectorAll('.password-rule')) note.textContent = PASSWORD_RULE;
 }
 
-// Only one of a page's forms shows at a time.
 function showForm(id: string): void {
   for (const form of document.querySelectorAll<HTMLFormElement>('.account-form')) {
     form.hidden = form.id !== id;
@@ -59,23 +56,26 @@ async function finishSignIn(): Promise<void> {
   location.href = 'index.html';
 }
 
+function requireSamePassword(passwordId: string, confirmId: string): void {
+  if (fieldValue(passwordId) !== fieldValue(confirmId)) {
+    throw new Error('Passwords do not match');
+  }
+}
+
 function wireRegister(): void {
   onSubmit('registerForm', async () => {
-    if (fieldValue('registerPassword') !== fieldValue('registerConfirm')) {
-      throw new Error('Passwords do not match');
-    }
+    requireSamePassword('registerPassword', 'registerConfirm');
     await registerAccount(fieldValue('registerUsername').trim(), fieldValue('registerPassword'),
       fieldValue('registerQuestion'), fieldValue('registerAnswer'));
     await finishSignIn();
   }, 'Registration failed');
 }
 
-// The log in and register pages offer portfolio login under their forms.
-function wirePagePortfolioButton(status: AuthStatus): void {
+function wirePagePortfolioButton(portfolioUrl: string | undefined): void {
   const portfolioBtn = el<HTMLElement | null>('pagePortfolioBtn');
-  if (status.portfolio && portfolioBtn) {
+  if (portfolioUrl && portfolioBtn) {
     el('portfolioLink').hidden = false;
-    wirePortfolioButton(portfolioBtn, status.portfolioUrl);
+    wirePortfolioButton(portfolioBtn, portfolioUrl);
   }
 }
 
@@ -88,8 +88,6 @@ function showLoginError(): void {
   showMessage(error, true);
 }
 
-// Reset takes two steps: the username brings up its security question, then
-// the answer and a new password change it.
 function wireLogin(): void {
   showLoginError();
   onSubmit('loginForm', async () => {
@@ -105,19 +103,29 @@ function wireLogin(): void {
     location.href = 'login.html';
   });
 
+  const question = el('resetQuestion');
   const answerField = el('resetAnswerField');
+  const submitBtn = el('resetSubmitBtn');
+  const firstStepLabel = submitBtn.textContent;
+  const showSecondStep = (second: boolean): void => {
+    for (const field of [question, answerField, el('resetPasswordField'), el('resetConfirmField'), el('resetPasswordRule')]) {
+      field.hidden = !second;
+    }
+    el<HTMLInputElement>('resetUsername').readOnly = second;
+    submitBtn.textContent = second ? 'Reset password' : firstStepLabel;
+  };
   onSubmit('resetForm', async () => {
     const username = fieldValue('resetUsername').trim();
     if (answerField.hidden) {
-      const question = el('resetQuestion');
       question.textContent = await resetQuestion(username);
-      for (const field of [question, answerField, el('resetPasswordField'), el('resetPasswordRule')]) field.hidden = false;
-      el<HTMLInputElement>('resetUsername').readOnly = true;
-      el('resetSubmitBtn').textContent = 'Reset password';
+      showSecondStep(true);
       el<HTMLElement | null>('resetAnswer')?.focus();
       return;
     }
+    requireSamePassword('resetPassword', 'resetConfirm');
     await resetPassword(username, fieldValue('resetAnswer'), fieldValue('resetPassword'));
+    el<HTMLFormElement>('resetForm').reset();
+    showSecondStep(false);
     showForm('loginForm');
     showMessage('Password changed. Log in with your new password.');
   }, 'Reset failed');
@@ -157,16 +165,15 @@ async function wireLinkPage(): Promise<void> {
 }
 
 async function mountAccountPage(): Promise<void> {
-  const status = await loadAuthStatus();
-  if (!status.accounts) {
-    for (const form of document.querySelectorAll<HTMLFormElement>('.account-form')) form.hidden = true;
-    el<HTMLElement | null>('loginLinks')?.toggleAttribute('hidden', true);
+  const posture = await loadPosture();
+  if (posture.mode !== 'public') {
+    showForm('');
     showMessage('Accounts are not turned on for this server.');
     return;
   }
   fillSecurityFields();
   fillRules();
-  wirePagePortfolioButton(status);
+  wirePagePortfolioButton(posture.portfolioUrl);
   if (el<HTMLElement | null>('registerForm')) wireRegister();
   if (el<HTMLElement | null>('loginForm')) wireLogin();
   if (el<HTMLElement | null>('linkForm')) await wireLinkPage();

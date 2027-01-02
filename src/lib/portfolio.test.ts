@@ -1,37 +1,21 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SECURITY_QUESTIONS } from '../shared/securityQuestions.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import type { AddressInfo } from 'node:net';
 import { SignJWT } from 'jose';
+import { reply, sendJson, startApp } from './testApp.test.js';
+import { LOCKED_OUT, MAX_FAILURES } from './loginLimiter.js';
+import { SECURITY_QUESTIONS } from '../shared/securityQuestions.js';
 
-const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-portfolio-test-'));
-const usersTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-portfolio-users-'));
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-process.env.SYNC_DATA_DIR = tmpDir;
-process.env.USERS_DATA_DIR = usersTmp;
-process.env.RATE_LIMIT_MAX = '0';
-process.env.JWT_SECRET = 'portfolio-test-secret';
-process.env.PORTFOLIO_SSO_URL = 'http://portfolio.test';
-process.env.PORTFOLIO_SSO_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
-delete process.env.LAN_MODE;
-
-const { createApp } = await import('./app.js');
-
-const app = createApp();
-const server = app.listen(0);
-await new Promise<void>((resolve) => server.once('listening', resolve));
-const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-
-after(async () => {
-  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-  await fs.rm(tmpDir, { recursive: true, force: true });
-  await fs.rm(usersTmp, { recursive: true, force: true });
-  for (const key of ['JWT_SECRET', 'PORTFOLIO_SSO_URL', 'PORTFOLIO_SSO_PUBLIC_KEY']) delete process.env[key];
+const SECRET = 'portfolio-test-secret';
+const PORTFOLIO_SSO_URL = 'http://portfolio.test';
+const { base, settings } = await startApp({
+  JWT_SECRET: SECRET,
+  PORTFOLIO_SSO_URL,
+  PORTFOLIO_SSO_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
 });
 
 function portfolioToken(sub: string, state: string, { aud = 'osrs-tracker', expiresIn = '5m' } = {}): Promise<string> {
@@ -56,8 +40,8 @@ async function startLogin(): Promise<{ state: string; cookie: string }> {
   return { state: location.searchParams.get('state')!, cookie };
 }
 
-async function callback(state: string, cookie: string, token: string): Promise<Response> {
-  return fetch(`${base}/sso/callback`, {
+async function callback(state: string, cookie: string, token: string, at = base): Promise<Response> {
+  return fetch(`${at}/sso/callback`, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookie },
@@ -89,12 +73,8 @@ function loginError(res: Response): string | null {
 type LoginReply = { token: string; user: { id: string; username: string } };
 type BankrollReply = { bankrolls: Record<string, { value: number; savedAt: number }> };
 
-async function postJson(url: string, body: unknown, token?: string): Promise<Response> {
-  return fetch(`${base}${url}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify(body),
-  });
+function postJson(url: string, body: unknown, token?: string, at = base): Promise<Response> {
+  return sendJson(at, 'POST', url, body, token);
 }
 
 test('status offers portfolio login and the portfolio address when it is configured', async () => {
@@ -146,6 +126,16 @@ test('an existing account can be linked once', async () => {
   const res = await postJson('/api/auth/portfolio/link', { code: other.code, username: 'linker', password: 'password-1' });
   assert.equal(res.status, 409);
   assert.equal(((await res.json()) as { error: string }).error, 'That account is already linked to another portfolio account');
+});
+
+test('linking with wrong passwords locks that username like a login does', async () => {
+  await postJson('/api/auth/register', { username: 'linklock', password: 'password-1', question: SECURITY_QUESTIONS[0], answer: 'rex' });
+  const { code } = await portfolioLogin('30');
+  for (let tries = 0; tries < MAX_FAILURES; tries++) {
+    assert.equal((await postJson('/api/auth/portfolio/link', { code, username: 'linklock', password: 'wrong' })).status, 401);
+  }
+  const locked = await postJson('/api/auth/portfolio/link', { code, username: 'linklock', password: 'password-1' });
+  assert.deepEqual(await reply(locked), { status: 429, error: LOCKED_OUT });
 });
 
 test('made-up codes are refused', async () => {
@@ -215,20 +205,16 @@ test('callback takes and refuses the same sample tokens as the shared package', 
   const samples = JSON.parse(readFileSync(
     new URL('../../src/lib/fixtures/portfolio-tokens.json', import.meta.url), 'utf8')) as TokenSamples;
   const cookie = `osrs_tracker_sso_state=${samples.secret}`;
-  const saved = process.env.PORTFOLIO_SSO_PUBLIC_KEY;
-  process.env.PORTFOLIO_SSO_PUBLIC_KEY = samples.publicKey;
-  try {
-    for (const [name, { token, username }] of Object.entries(samples.accepted)) {
-      const location = new URL((await callback(samples.state, cookie, token)).headers.get('location')!, base);
-      assert.equal(location.pathname, '/link.html', name);
-      const code = location.searchParams.get('link');
-      assert.deepEqual(await (await postJson('/api/auth/portfolio/pending', { code })).json(), { username }, name);
-    }
-    for (const [name, token] of Object.entries(samples.refused)) {
-      assert.equal(loginError(await callback(samples.state, cookie, token)), REJECTED, name);
-    }
-  } finally {
-    process.env.PORTFOLIO_SSO_PUBLIC_KEY = saved;
+  const sampled = await startApp({ JWT_SECRET: SECRET, PORTFOLIO_SSO_URL, PORTFOLIO_SSO_PUBLIC_KEY: samples.publicKey });
+  for (const [name, { token, username }] of Object.entries(samples.accepted)) {
+    const location = new URL((await callback(samples.state, cookie, token, sampled.base)).headers.get('location')!, base);
+    assert.equal(location.pathname, '/link.html', name);
+    const code = location.searchParams.get('link');
+    assert.deepEqual(await (await postJson('/api/auth/portfolio/pending', { code }, undefined, sampled.base)).json(),
+      { username }, name);
+  }
+  for (const [name, token] of Object.entries(samples.refused)) {
+    assert.equal(loginError(await callback(samples.state, cookie, token, sampled.base)), REJECTED, name);
   }
 });
 
@@ -270,35 +256,35 @@ test('a portfolio account with no name gets a made-up username', async () => {
   const code = location.searchParams.get('link')!;
   assert.deepEqual(await (await postJson('/api/auth/portfolio/pending', { code })).json(), { username: '' });
   const made = await (await postJson('/api/auth/portfolio/new', { code })).json() as LoginReply;
-  assert.match(made.user.username, /^player\d*$/);
+  assert.equal(made.user.username, 'player');
 });
 
 test('portfolio login is not offered when it is not set up', async () => {
-  const saved = process.env.PORTFOLIO_SSO_URL;
-  delete process.env.PORTFOLIO_SSO_URL;
-  try {
-    assert.equal((await fetch(`${base}/sso/login`, { redirect: 'manual' })).status, 404);
-  } finally {
-    process.env.PORTFOLIO_SSO_URL = saved;
+  const plain = await startApp({ JWT_SECRET: SECRET });
+  assert.deepEqual(await (await fetch(`${plain.base}/api/auth/status`)).json(), { mode: 'public', accounts: true });
+  for (const [method, route] of [['GET', '/sso/login'], ['POST', '/sso/callback'], ['POST', '/api/auth/portfolio']] as const) {
+    const res = await fetch(`${plain.base}${route}`, { method, redirect: 'manual' });
+    assert.deepEqual(await reply(res), { status: 404, error: 'Not found' }, route);
   }
 });
 
 test('a login code for an account removed since is refused', async () => {
-  const { storagePathFor } = await import('./jsonStore.js');
   const { code } = await portfolioLogin('640');
   const made = (await (await postJson('/api/auth/portfolio/new', { code })).json()) as LoginReply;
   const again = await portfolioLogin('640');
-  await fs.rm(storagePathFor(usersTmp, made.user.id));
+  await fs.rm(path.join(settings.usersDir, `${made.user.id}.json`));
   assert.equal((await postJson('/api/auth/portfolio', { code: again.code })).status, 401);
 });
 
-test('login codes left unused expire', async () => {
-  const { code } = await portfolioLogin('30');
+test('login codes left unused expire, and a login made after that still works', async () => {
+  const { code } = await portfolioLogin('700');
+  assert.equal((await postJson('/api/auth/portfolio/pending', { code })).status, 200);
   const realNow = Date.now;
   Date.now = () => realNow() + 11 * 60 * 1000;
   try {
-    await portfolioLogin('31');
     assert.equal((await postJson('/api/auth/portfolio/pending', { code })).status, 400);
+    const later = await portfolioLogin('701');
+    assert.equal((await postJson('/api/auth/portfolio/pending', { code: later.code })).status, 200);
   } finally {
     Date.now = realNow;
   }

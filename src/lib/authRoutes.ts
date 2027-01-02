@@ -1,72 +1,45 @@
 import type { Request, Response } from 'express';
-import { lanModeConfigured, mintApiToken, mintWildcardToken, publicUser, requireAccount, sendSignedIn } from './auth.js';
-import { jwtAuthConfigured } from './config.js';
-import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH } from '../shared/accountRules.js';
-import { loginUser, mergeBankrolls, registerUser, resetPassword, securityQuestionFor } from './users.js';
-import type { SavedBankroll } from './users.js';
-import { portfolioConfigured, portfolioUrl } from './portfolio.js';
+import { accountView, extractBearerToken, mintAccountToken, mintLanToken, sendSignedIn } from './auth.js';
+import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, characters, trimSpaces } from '../shared/accountRules.js';
+import { MAX_SECURITY_ANSWER, normalizeAnswer } from '../shared/securityQuestions.js';
+import { parseBankrolls } from './accounts.js';
+import type { Accounts, SavedBankroll } from './accounts.js';
 import { httpError } from './errors.js';
+import { jsonFields, readBody } from './jsonStore.js';
+import type { PlayerAccess } from './playerAccess.js';
+import type { Settings } from './settings.js';
+import { UNAUTHORIZED } from '../shared/api.js';
 
-function readBody(body: unknown): Record<string, unknown> {
-  if (!body || typeof body !== 'object') {
-    throw httpError('Invalid JSON body', 400);
-  }
-  return body as Record<string, unknown>;
+type Handler = (req: Request, res: Response) => Promise<void>;
+
+export interface AuthRoutes {
+  authStatus: Handler;
+  authMintToken: Handler;
+  authMe: Handler;
+  authRelease: Handler;
+  authBankrolls: Handler;
 }
 
-export function readCredentials(body: unknown): { username: string; password: string } {
-  const { username, password } = readBody(body);
+/** The routes that make an account, log in to one and reset its password. */
+export interface AccountRoutes {
+  authRegister: Handler;
+  authLogin: Handler;
+  authResetQuestion: Handler;
+  authResetPassword: Handler;
+}
+
+export function readCredentials(fields: Readonly<Record<string, unknown>>): { username: string; password: string } {
+  const { username, password } = fields;
   if (typeof username !== 'string' || typeof password !== 'string') {
     throw httpError('Username and password are required', 400);
   }
   // Reject oversized inputs before they reach scrypt - a multi-MB password
   // under concurrency is a cheap CPU-exhaustion vector.
-  const trimmed = username.trim();
-  if (trimmed.length > MAX_USERNAME_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+  const trimmed = trimSpaces(username);
+  if (characters(trimmed) > MAX_USERNAME_LENGTH || characters(password) > MAX_PASSWORD_LENGTH) {
     throw httpError('Username or password too long', 400);
   }
   return { username: trimmed, password };
-}
-
-export async function authStatus(_req: Request, res: Response): Promise<void> {
-  if (lanModeConfigured()) {
-    res.json({ mode: 'lan', accounts: false, lanToken: await mintWildcardToken() });
-  } else if (jwtAuthConfigured()) {
-    res.json({ mode: 'public', accounts: true, ...(portfolioConfigured() ? { portfolio: true, portfolioUrl: portfolioUrl() } : {}) });
-  } else {
-    res.json({ mode: 'guest', accounts: false });
-  }
-}
-
-export async function authRegister(req: Request, res: Response): Promise<void> {
-  if (lanModeConfigured()) {
-    throw httpError('Registration is disabled in LAN mode', 403);
-  }
-  const { username, password } = readCredentials(req.body);
-  const { question, answer } = readBody(req.body);
-  await sendSignedIn(res, await registerUser(username, password, question, answer), 201);
-}
-
-export async function authLogin(req: Request, res: Response): Promise<void> {
-  if (lanModeConfigured()) {
-    throw httpError('Sign-in is disabled in LAN mode', 403);
-  }
-  const { username, password } = readCredentials(req.body);
-  await sendSignedIn(res, await loginUser(username, password));
-}
-
-export async function authMintToken(req: Request, res: Response): Promise<void> {
-  if (lanModeConfigured()) {
-    // LAN posture has no accounts; the wildcard token is the plugin token.
-    res.json({ token: await mintWildcardToken() });
-    return;
-  }
-  const user = await requireAccount(req);
-  res.json({ token: await mintApiToken(user.id, user.tokenVersion) });
-}
-
-export async function authMe(req: Request, res: Response): Promise<void> {
-  res.json(publicUser(await requireAccount(req)));
 }
 
 // Bucket names are "Playing as" names (or the guest bucket), so short; a cap
@@ -74,53 +47,119 @@ export async function authMe(req: Request, res: Response): Promise<void> {
 const MAX_BANKROLLS = 50;
 
 function readBankrolls(body: unknown): Record<string, SavedBankroll> {
-  const raw = (body as Record<string, unknown> | null)?.bankrolls;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  const sent = jsonFields(jsonFields(body)?.bankrolls);
+  if (!sent) {
     throw httpError('Invalid JSON body', 400);
   }
-  const entries = Object.entries(raw as Record<string, unknown>);
-  if (entries.length > MAX_BANKROLLS) {
+  if (Object.keys(sent).length > MAX_BANKROLLS) {
     throw httpError('Too many bankrolls', 400);
   }
-  // No prototype, so a bucket named __proto__ or toString is just a key.
-  const bankrolls: Record<string, SavedBankroll> = Object.create(null);
-  for (const [bucket, entry] of entries) {
-    const { value, savedAt } = (entry ?? {}) as Record<string, unknown>;
-    if (bucket.length <= 64 && typeof value === 'number' && Number.isFinite(value) && value >= 0
-      && typeof savedAt === 'number' && Number.isFinite(savedAt)) {
-      bankrolls[bucket] = { value, savedAt };
+  return parseBankrolls(sent);
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+export function authRoutes(settings: Settings, accounts: Accounts, access: PlayerAccess): AuthRoutes {
+  async function authStatus(_req: Request, res: Response): Promise<void> {
+    switch (settings.posture) {
+      case 'lan':
+        res.json({ mode: 'lan', accounts: false, lanToken: await mintLanToken(settings.jwtSecret) });
+        break;
+      case 'public':
+        res.json({
+          mode: 'public',
+          accounts: true,
+          ...(settings.portfolio ? { portfolio: true, portfolioUrl: settings.portfolio.url } : {}),
+        });
+        break;
+      case 'guest':
+        res.json({ mode: 'guest', accounts: false });
+        break;
     }
   }
-  return bankrolls;
+
+  async function authMintToken(req: Request, res: Response): Promise<void> {
+    switch (settings.posture) {
+      case 'lan':
+        // LAN posture has no accounts; the LAN token is the plugin token.
+        res.json({ token: await mintLanToken(settings.jwtSecret) });
+        break;
+      case 'public': {
+        const user = await access.account(extractBearerToken(req));
+        res.json({ token: await mintAccountToken(settings.jwtSecret, user.id, user.tokenVersion) });
+        break;
+      }
+      case 'guest':
+        throw httpError(UNAUTHORIZED, 401);
+    }
+  }
+
+  async function authMe(req: Request, res: Response): Promise<void> {
+    res.json(accountView(await access.account(extractBearerToken(req))));
+  }
+
+  async function authRelease(req: Request, res: Response): Promise<void> {
+    const user = await access.account(extractBearerToken(req));
+    const { rsn } = readBody(req.body);
+    if (typeof rsn !== 'string') {
+      throw httpError('Invalid username', 400);
+    }
+    res.json(accountView(await access.release(user.id, rsn)));
+  }
+
+  async function authBankrolls(req: Request, res: Response): Promise<void> {
+    const user = await access.account(extractBearerToken(req));
+    res.json({ bankrolls: await accounts.mergeBankrolls(user.id, readBankrolls(req.body)) });
+  }
+
+  return { authStatus, authMintToken, authMe, authRelease, authBankrolls };
 }
 
-export async function authBankrolls(req: Request, res: Response): Promise<void> {
-  const user = await requireAccount(req);
-  res.json({ bankrolls: await mergeBankrolls(user.id, readBankrolls(req.body)) });
-}
+/** Each route answers 404 on a server whose posture has no accounts. */
+export function accountRoutes(settings: Settings, accounts: Accounts): AccountRoutes {
+  if (settings.posture !== 'public') {
+    const off = (): never => {
+      throw httpError('Accounts are not enabled on this server', 404);
+    };
+    return { authRegister: off, authLogin: off, authResetQuestion: off, authResetPassword: off };
+  }
+  const { jwtSecret } = settings;
 
-// Two steps: the username brings up its security question, then the answer
-// and a new password change it.
-export async function authResetQuestion(req: Request, res: Response): Promise<void> {
-  if (!jwtAuthConfigured() || lanModeConfigured()) {
-    throw httpError('Account auth is not enabled on this server', 501);
+  async function authRegister(req: Request, res: Response): Promise<void> {
+    const fields = readBody(req.body);
+    const { username, password } = readCredentials(fields);
+    const user = await accounts.registerUser(username, password, text(fields.question), text(fields.answer));
+    await sendSignedIn(jwtSecret, res, user, 201);
   }
-  const { username } = readBody(req.body);
-  if (typeof username !== 'string' || !username.trim() || username.trim().length > MAX_USERNAME_LENGTH) {
-    throw httpError('Enter your username', 400);
-  }
-  res.json({ question: await securityQuestionFor(username.trim()) });
-}
 
-export async function authResetPassword(req: Request, res: Response): Promise<void> {
-  if (!jwtAuthConfigured() || lanModeConfigured()) {
-    throw httpError('Account auth is not enabled on this server', 501);
+  async function authLogin(req: Request, res: Response): Promise<void> {
+    const { username, password } = readCredentials(readBody(req.body));
+    await sendSignedIn(jwtSecret, res, await accounts.loginUser(username, password));
   }
-  const { username, password } = readCredentials(req.body);
-  const { answer } = readBody(req.body);
-  if (typeof answer !== 'string' || answer.length > MAX_PASSWORD_LENGTH) {
-    throw httpError('That answer is wrong', 400);
+
+  // Two steps: the username brings up its security question, then the answer
+  // and a new password change it.
+  async function authResetQuestion(req: Request, res: Response): Promise<void> {
+    const trimmed = trimSpaces(text(readBody(req.body).username));
+    if (!trimmed || characters(trimmed) > MAX_USERNAME_LENGTH) {
+      throw httpError('Enter your username', 400);
+    }
+    res.json({ question: await accounts.securityQuestionFor(trimmed) });
   }
-  await resetPassword(username, answer, password);
-  res.json({ reset: true });
+
+  async function authResetPassword(req: Request, res: Response): Promise<void> {
+    const fields = readBody(req.body);
+    const { username, password } = readCredentials(fields);
+    const { answer } = fields;
+    // An answer longer than any that can be set is wrong without asking scrypt.
+    if (typeof answer !== 'string' || characters(normalizeAnswer(answer)) > MAX_SECURITY_ANSWER) {
+      throw httpError('That answer is wrong', 400);
+    }
+    await accounts.resetPassword(username, answer, password);
+    res.json({ reset: true });
+  }
+
+  return { authRegister, authLogin, authResetQuestion, authResetPassword };
 }

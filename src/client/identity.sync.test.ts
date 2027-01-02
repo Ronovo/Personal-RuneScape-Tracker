@@ -8,7 +8,7 @@ const store = new Map<string, string>();
 const posted: unknown[] = [];
 let blockStorage = false;
 let bankrollsReply: () => Response;
-let watchlistReply: () => Response;
+let watchlistReply: () => Response | Promise<Response>;
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -36,8 +36,9 @@ Object.assign(globalThis, {
 });
 
 const {
-  getBankroll, getWatchlist, loadWatchlist, setBankroll, setUsername, syncBankrolls, toggleWatchlist,
+  getBankroll, getWatchlist, loadWatchlist, setBankroll, syncBankrolls, toggleWatchlist,
 } = await import('./identity.js');
+const { playAs } = await import('./session.js');
 
 beforeEach(() => {
   store.clear();
@@ -91,16 +92,58 @@ test('a bankroll that is not a real amount is not saved', () => {
 });
 
 test('a blank name is not played as', () => {
-  setUsername('   ');
+  playAs('   ');
   assert.equal(store.get('osrs_current_user'), undefined);
 });
 
-test('an unreachable watchlist keeps the list already loaded for that name', async () => {
+test('an unreachable watchlist keeps the list already loaded for that name, and shows none for another', async () => {
   store.set('osrs_current_user', 'Zezima');
   watchlistReply = () => json(200, { itemIds: [4151] });
   assert.deepEqual(await loadWatchlist(), [4151]);
   watchlistReply = () => { throw new Error('offline'); };
   assert.deepEqual(await loadWatchlist(), [4151]);
+  store.set('osrs_current_user', 'Lynx Titan');
+  assert.deepEqual(await loadWatchlist(), []);
+});
+
+test('a watchlist the server refuses to show is blanked', async () => {
+  store.set('osrs_current_user', 'Zezima');
+  for (const status of [401, 403]) {
+    watchlistReply = () => json(200, { itemIds: [4151] });
+    assert.deepEqual(await loadWatchlist(), [4151]);
+    watchlistReply = () => json(status, { error: 'Unauthorized' });
+    assert.deepEqual(await loadWatchlist(), [], `after a ${status}`);
+  }
+});
+
+test('a watchlist answer that arrives after the player changed is dropped', async () => {
+  store.set('osrs_current_user', 'Zezima');
+  let answer: (reply: Response) => void = () => {};
+  watchlistReply = () => new Promise<Response>((resolve) => { answer = resolve; });
+  const slow = loadWatchlist();
+
+  store.delete('osrs_current_user');
+  store.set('osrs_flip_watchlist::_guest_', '[561]');
+  assert.deepEqual(await loadWatchlist(), [561]);
+  answer(json(200, { itemIds: [4151] }));
+  assert.deepEqual(await slow, [561]);
+  assert.deepEqual(getWatchlist(), [561]);
+});
+
+test('a star that is not saved says why: refused, failed, or unreachable', async () => {
+  store.set('osrs_current_user', 'Zezima');
+  await loadWatchlist();
+  const heard: string[] = [];
+  for (const reply of [() => json(403, { error: 'Not your name' }), () => json(500, {}), () => { throw new Error('offline'); }]) {
+    watchlistReply = reply;
+    toggleWatchlist(4151, (message) => heard.push(message));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.deepEqual(heard, [
+    'Your watchlist was not saved. Sign in again to keep it.',
+    'Your watchlist was not saved.',
+    'Your watchlist was not saved: the server could not be reached.',
+  ]);
 });
 
 test('a star whose save is refused, with nobody listening for the failure, stays starred here', async () => {

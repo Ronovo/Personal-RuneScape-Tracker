@@ -47,9 +47,11 @@ Where a file belongs:
 
 ## Tests
 
-`node:test`, no framework. Server tests live beside their module as
-`*.test.ts`; client tests only cover the pure modules, since the page scripts
-are top-level DOM wiring.
+`node:test`, no framework. Tests live beside their module as `*.test.ts`.
+Route tests start the real app with `startApp()` from `testApp.test.ts`, on the
+real file store in a temp folder, and hand it `memoryPriceFeed()` where the
+Wiki's prices would be. Client tests load a page's HTML and its script into
+jsdom through `pageHarness.test.ts`.
 
 - A test that only exercises a helper nothing else calls is not coverage.
   If a test needs a function to exist, production should call that function too.
@@ -83,3 +85,7 @@ Each script has a `--check` mode. The quest and leagues scripts check the curren
 still decodes every name in `data/sync/` (the leagues one writes its output first); the combat
 achievement script checks against the RuneLite jar instead. They are deliberately not part of `npm run build`,
 which stays offline.
+
+`npm run import:account-rules` refreshes one more file, and needs Python with `ronovo_portfolio_auth` installed.
+It reads that package's account rules into `src/lib/fixtures/account-rules.json`, and `accountRules.test.ts` then
+fails wherever the tracker's own rules differ. It only reads the package.

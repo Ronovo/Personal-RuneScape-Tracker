@@ -149,41 +149,6 @@ export function storageRemove(store: StoreName, key: string): void {
   }
 }
 
-export const API_TOKEN_KEY = 'osrs_api_token';
-export const UNAUTHORIZED_HINT =
-  'Unauthorized. Sign in on this site, or open the tracker on your LAN host to pick up its API token.';
-
-export function apiAuthHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
-  const token = storageGet('local', API_TOKEN_KEY)?.trim();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
-}
-
-// Fetch + parse, leaving the ok/error decision to the caller - every synced tab
-// (through loadSyncedTab) treats a 404 as "nothing synced yet" rather than an
-// error, so this can't own that decision itself.
-export async function fetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T }> {
-  const res = await fetch(url, {
-    ...init,
-    headers: { ...apiAuthHeaders(), ...(init?.headers as Record<string, string> | undefined) },
-  });
-  const contentType = res.headers.get('content-type') ?? '';
-  if (!contentType.includes('application/json')) {
-    throw new Error(
-      'Server returned HTML instead of JSON. Stop the running tracker, run npm start again, then retry.',
-    );
-  }
-  const data = (await res.json()) as T;
-  // A bare "Unauthorized" means the API token is missing or stale; a specific reason, such as a wrong password,
-  // is shown as the server wrote it.
-  const reason = (data as { error?: unknown }).error;
-  if (res.status === 401 && (reason === undefined || reason === 'Unauthorized')) {
-    return { ok: false, status: 401, data: { ...(data as object), error: UNAUTHORIZED_HINT } as T };
-  }
-  return { ok: res.ok, status: res.status, data };
-}
-
 // Every page's catch block reduces an unknown error the same way; only the
 // per-call fallback text differs.
 export function errorMessage(err: unknown, fallback: string): string {

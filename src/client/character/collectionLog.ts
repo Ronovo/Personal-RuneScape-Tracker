@@ -1,6 +1,7 @@
 import { fmt, escapeHtml, fmtSyncedAt, syncHelpHtml, wireFilterGroup, el } from '../format.js';
 import type { CollectionLogData, CollectionGroup, CollectionCategory } from '../../shared/api.js';
-import { loadSyncedTab, pillClass, progressClass } from './context.js';
+import { loadSyncedTab, syncedEmptyText } from '../syncedTab.js';
+import { pillClass, progressClass } from './context.js';
 import type { CharacterTabContext } from './context.js';
 
 const CL_SYNC_HELP_HTML = syncHelpHtml(
@@ -48,8 +49,10 @@ function matchesProgressFilter(c: CollectionCategory): boolean {
 
 function renderGroupPills(groupName: string): void {
   const group = groupsData.find((g) => g.group === groupName);
-  /* c8 ignore next - the selected group always comes from the list */
-  if (!group) return;
+  if (!group) {
+    groupsEl.innerHTML = `<p class="status">${syncedEmptyText('collection log entries')}</p>`;
+    return;
+  }
   const categories = group.categories.filter(matchesProgressFilter);
   if (!categories.length) {
     groupsEl.innerHTML = '<p class="status">No categories match this filter.</p>';
@@ -75,7 +78,7 @@ function setGroups(groups: CollectionGroup[]): void {
   groupButtonsEl.innerHTML = groups
     .map((g) => `<button data-group="${escapeHtml(g.group)}">${escapeHtml(g.group)}</button>`)
     .join('');
-  selectedGroup = groups[0]!.group;
+  selectedGroup = groups[0]?.group ?? '';
   selectFilter('all');
   selectGroupTab(selectedGroup);
 }
@@ -97,6 +100,7 @@ function renderCategoryGrid(category: CollectionCategory): void {
 
 export function initCollectionLogTab(refs: CollectionLogTabRefs): void {
   syncHelpEl = refs.syncHelpEl;
+  syncHelpEl.innerHTML = CL_SYNC_HELP_HTML;
   resultEl = refs.resultEl;
   groupsEl = refs.groupsEl;
   gridTitleEl = refs.gridTitleEl;
@@ -130,17 +134,16 @@ function renderCollectionLog(data: CollectionLogData): void {
 
   setGroups(data.groups);
 
-  gridTitleEl.textContent = 'Pick a category below to see its items';
+  gridTitleEl.textContent = data.groups.length ? 'Pick a category below to see its items' : '';
   itemGridEl.innerHTML = '';
 }
 
 export function loadCollectionLog(username: string, ctx: CharacterTabContext): Promise<void> {
   return loadSyncedTab<CollectionLogData>({
     url: `/api/collectionlog/${encodeURIComponent(username)}`,
-    ctx,
+    ...ctx,
     resultEl,
     syncHelpEl,
-    syncHelpHtml: CL_SYNC_HELP_HTML,
     errorText: 'Failed to load collection log',
     render: renderCollectionLog,
   });

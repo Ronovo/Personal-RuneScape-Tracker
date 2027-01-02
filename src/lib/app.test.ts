@@ -1,50 +1,31 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import type { AddressInfo } from 'node:net';
+import { createApp, jsonErrors } from './app.js';
+import { mintLanToken } from './auth.js';
+import { httpError } from './errors.js';
+import { readSettings } from './settings.js';
+import { startApp, tempDir } from './testApp.test.js';
 
-// Same SYNC_DATA_DIR-before-first-import requirement as sync.test.ts - app.js
-// statically imports sync.js and watchlist.js, so createApp() has to come
-// from a dynamic import performed after both env vars are set.
-const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-app-test-'));
-const watchlistTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-app-watchlist-test-'));
-process.env.SYNC_DATA_DIR = tmpDir;
-process.env.WATCHLIST_DATA_DIR = watchlistTmpDir;
-process.env.JWT_SECRET = 'app-test-secret';
-process.env.LAN_MODE = '1';
-process.env.RATE_LIMIT_MAX = '0';
+const SECRET = 'app-test-secret';
+const { base, settings } = await startApp({ JWT_SECRET: SECRET, LAN_MODE: '1' });
+const AUTH = { Authorization: `Bearer ${await mintLanToken(SECRET)}` };
 
-const { createApp } = await import('./app.js');
-const { mintWildcardToken } = await import('./auth.js');
-
-const app = createApp();
-const server = app.listen(0);
-await new Promise<void>((resolve) => server.once('listening', resolve));
-const { port } = server.address() as AddressInfo;
-const base = `http://127.0.0.1:${port}`;
-const TOKEN = await mintWildcardToken();
-const AUTH = { Authorization: `Bearer ${TOKEN}` };
-
-after(async () => {
-  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-  await fs.rm(tmpDir, { recursive: true, force: true });
-  await fs.rm(watchlistTmpDir, { recursive: true, force: true });
-  delete process.env.JWT_SECRET;
-  delete process.env.LAN_MODE;
-});
-
-test('an empty collection log reads as not synced', async () => {
+test('a collection log synced empty reads as an empty log, not as never synced', async () => {
   const username = 'empty-log-user';
+  assert.equal((await fetch(`${base}/api/collectionlog/${username}`, { headers: AUTH })).status, 404);
   const postRes = await fetch(`${base}/api/sync/collectionlog`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...AUTH },
-    body: JSON.stringify({ username, collectionLog: { groups: [] } })
+    body: JSON.stringify({ username, syncedAt: 'now', collectionLog: { groups: [] } })
   });
   assert.equal(postRes.status, 200);
   const clogRes = await fetch(`${base}/api/collectionlog/${username}`, { headers: AUTH });
-  assert.equal(clogRes.status, 404);
+  assert.equal(clogRes.status, 200);
+  assert.deepEqual(await clogRes.json(), {
+    username, syncedAt: 'now', itemsObtained: 0, itemsAvailable: 0, categoriesFinished: 0, categoriesAvailable: 0, groups: [],
+  });
 });
 
 test('route round-trip: sync then read back leagues/quests/collectionlog', async () => {
@@ -154,7 +135,6 @@ test('combat achievements are counted per boss, completed or not', async () => {
   ]);
 });
 
-
 test('POST sync omitting completedTasks preserves the previously synced tasks', async () => {
   const username = 'quests-only-usr';
   const firstRes = await fetch(`${base}/api/sync/leagues`, {
@@ -167,7 +147,6 @@ test('POST sync omitting completedTasks preserves the previously synced tasks', 
   });
   assert.equal(firstRes.status, 200);
 
-  // Mirrors the plugin's "Sync Quests" button, which posts to /api/sync/quests.
   const secondRes = await fetch(`${base}/api/sync/quests`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...AUTH },
@@ -201,7 +180,6 @@ test('POST syncing only quests on a brand-new account reports tasks as not synce
   });
   assert.equal(res.status, 200);
 
-  // Never having synced tasks must read as "go sync", not "synced, 0 tasks".
   const leaguesRes = await fetch(`${base}/api/leagues/${encodeURIComponent(username)}`, { headers: AUTH });
   assert.equal(leaguesRes.status, 404);
 
@@ -235,9 +213,6 @@ test('section sync routes update only their section', async () => {
   });
   assert.equal(tasksRes.status, 200);
 
-  const leaguesRes = await fetch(`${base}/api/leagues/${encodeURIComponent(username)}`, { headers: AUTH });
-  assert.equal(leaguesRes.status, 200);
-
   const questsRes = await fetch(`${base}/api/sync/quests`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...AUTH },
@@ -253,6 +228,8 @@ test('section sync routes update only their section', async () => {
   const quests = (await questsRead.json()) as { quests: unknown[] };
   assert.equal(quests.quests.length, 1);
 
+  const leaguesRes = await fetch(`${base}/api/leagues/${encodeURIComponent(username)}`, { headers: AUTH });
+  assert.equal(leaguesRes.status, 200);
   const leagues = (await leaguesRes.json()) as { completedTasks: { taskId: string }[] };
   assert.equal(leagues.completedTasks.length, 1);
   assert.equal(leagues.completedTasks[0]?.taskId, 'client-of-kourend');
@@ -269,7 +246,7 @@ test('GET player data without a bearer token is 401 when auth is configured', as
 });
 
 test('responses include security headers', async () => {
-  const res = await fetch(`${base}/api/ge/search?q=abyssal`);
+  const res = await fetch(`${base}/api/auth/status`);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(res.headers.get('x-frame-options'), 'DENY');
   assert.ok(res.headers.get('content-security-policy')?.includes("default-src 'self'"));
@@ -282,8 +259,6 @@ test('GET /api/health reports ok and the running build, without auth', async () 
   assert.equal(res.status, 200);
   const body = await res.json() as { ok?: boolean; version?: string };
   assert.equal(body.ok, true);
-  // The question after a rebuild is not "is something up" but "is this the
-  // build I just made", so the version has to be real, not a placeholder.
   assert.match(body.version ?? '', /^\d+\.\d+\.\d+$/);
 });
 
@@ -348,9 +323,6 @@ test('GET hiscores rejects a path-traversal username with 400', async () => {
   assert.equal(res.status, 400);
 });
 
-// Errors thrown by middleware never reach a route, so asyncHandler cannot
-// shape them. Before jsonErrors() existed, Express answered these with an HTML
-// page containing a stack trace and absolute filesystem paths.
 test('a malformed JSON body is a JSON 400, with no parser detail or stack', async () => {
   const res = await fetch(`${base}/api/sync/quests`, {
     method: 'POST',
@@ -408,15 +380,7 @@ test('every error path an unauthenticated caller can reach answers in JSON', asy
   }
 });
 
-// A tagged error is a sentence written for the caller; an untagged one is a
-// crash whose message is a filesystem path or a parser internal. The status
-// code alone doesn't tell them apart - a 501 saying "auth is not enabled" used
-// to reach the client as "Internal error", which is exactly the wrong answer
-// for a deployer who forgot to set JWT_SECRET.
-test('jsonErrors keeps a deliberate 5xx message and masks an unexpected one', async () => {
-  const { jsonErrors } = await import('./app.js');
-  const { httpError } = await import('./errors.js');
-
+test('jsonErrors keeps a deliberate 5xx message and masks an unexpected one', () => {
   function capture(err: unknown): { status: number; body: unknown } {
     let status = 200;
     let body: unknown;
@@ -429,15 +393,11 @@ test('jsonErrors keeps a deliberate 5xx message and masks an unexpected one', as
     return { status, body };
   }
 
-  // Authored, whatever the status.
   assert.deepEqual(capture(httpError('Upstream is unavailable', 502)),
     { status: 502, body: { error: 'Upstream is unavailable' } });
-  assert.deepEqual(capture(httpError('Account auth is not enabled on this server', 501)),
-    { status: 501, body: { error: 'Account auth is not enabled on this server' } });
   assert.deepEqual(capture(httpError('Invalid username', 400)),
     { status: 400, body: { error: 'Invalid username' } });
 
-  // Untagged: a crash, and its message is never sent.
   assert.deepEqual(capture(new Error('ENOENT: /home/someone/secret.json')),
     { status: 500, body: { error: 'Internal error' } });
   assert.deepEqual(capture('a thrown string'), { status: 500, body: { error: 'Internal error' } });
@@ -448,50 +408,36 @@ test('jsonErrors keeps a deliberate 5xx message and masks an unexpected one', as
 });
 
 test('the coverage reports are served from their folder, without the client CSP', async () => {
-  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-app-coverage-'));
+  const folder = await tempDir();
   await fs.mkdir(path.join(folder, 'coverage', 'ts'), { recursive: true });
   await fs.writeFile(path.join(folder, 'coverage', 'index.html'), 'landing page');
   await fs.writeFile(path.join(folder, 'coverage', 'ts', 'index.html'), 'ts report');
   await fs.writeFile(path.join(folder, 'secret.txt'), 'secret');
-  const reports = createApp({ coverageDir: path.join(folder, 'coverage') }).listen(0);
-  await new Promise<void>((resolve) => reports.once('listening', resolve));
-  const reportsBase = `http://127.0.0.1:${(reports.address() as AddressInfo).port}`;
-  try {
-    const bare = await fetch(`${reportsBase}/coverage`, { redirect: 'manual' });
-    assert.equal(bare.status, 301);
-    assert.equal(bare.headers.get('location'), '/coverage/');
-    const landing = await fetch(`${reportsBase}/coverage/`);
-    assert.equal(await landing.text(), 'landing page');
-    assert.equal(landing.headers.get('content-security-policy'), null);
-    assert.equal(await (await fetch(`${reportsBase}/coverage/ts/`)).text(), 'ts report');
-    assert.equal((await fetch(`${reportsBase}/coverage/js/`)).status, 404);
-    const escape = await fetch(`${reportsBase}/coverage/%2e%2e/secret.txt`);
-    assert.notEqual(escape.status, 200);
-    assert.notEqual(await escape.text(), 'secret');
-    assert.ok((await fetch(`${reportsBase}/`)).headers.get('content-security-policy'));
-  } finally {
-    await new Promise<void>((resolve) => reports.close(() => resolve()));
-    await fs.rm(folder, { recursive: true, force: true });
-  }
+  const reports = await startApp({ JWT_SECRET: SECRET, LAN_MODE: '1' }, { coverageDir: path.join(folder, 'coverage') });
+
+  const bare = await fetch(`${reports.base}/coverage`, { redirect: 'manual' });
+  assert.equal(bare.status, 301);
+  assert.equal(bare.headers.get('location'), '/coverage/');
+  const landing = await fetch(`${reports.base}/coverage/`);
+  assert.equal(await landing.text(), 'landing page');
+  assert.equal(landing.headers.get('content-security-policy'), null);
+  assert.equal(await (await fetch(`${reports.base}/coverage/ts/`)).text(), 'ts report');
+  assert.equal((await fetch(`${reports.base}/coverage/js/`)).status, 404);
+  const escape = await fetch(`${reports.base}/coverage/${encodeURIComponent('../secret.txt')}`);
+  assert.notEqual(escape.status, 200);
+  assert.notEqual(await escape.text(), 'secret');
+  assert.ok((await fetch(`${reports.base}/`)).headers.get('content-security-policy'));
 });
 
-test('jsonErrors hands an error to Express once a response has started', async () => {
-  const { jsonErrors } = await import('./app.js');
+test('jsonErrors hands an error to Express once a response has started', () => {
   const passed: unknown[] = [];
   const err = new Error('late');
   jsonErrors(err, {} as never, { headersSent: true } as never, (e?: unknown) => { passed.push(e); });
   assert.deepEqual(passed, [err]);
 });
 
-test('TRUST_PROXY takes a hop count or a named preset', async () => {
-  const saved = process.env.TRUST_PROXY;
-  try {
-    for (const [value, expected] of [['2', 2], ['loopback', 'loopback'], ['  ', false]] as const) {
-      process.env.TRUST_PROXY = value;
-      assert.equal(createApp().get('trust proxy'), expected, `TRUST_PROXY="${value}"`);
-    }
-  } finally {
-    if (saved === undefined) delete process.env.TRUST_PROXY;
-    else process.env.TRUST_PROXY = saved;
-  }
+test('the app trusts a proxy only when the settings name one', () => {
+  assert.equal(createApp(settings).get('trust proxy'), false);
+  assert.equal(createApp(readSettings({ TRUST_PROXY: '2' })).get('trust proxy'), 2);
+  assert.equal(createApp(readSettings({ TRUST_PROXY: 'loopback' })).get('trust proxy'), 'loopback');
 });

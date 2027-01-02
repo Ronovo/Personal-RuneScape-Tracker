@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { memoryPriceFeed } from './memoryPriceFeed.test.js';
+import { getFlipCandidates, getItemDetail, getMovers, openMarket, searchItems } from './prices.js';
+import type { FlipsQuery } from '../shared/flipsQuery.js';
 
 // The wiki price API leaves fields out: an item may trade on one side only, have no buy limit, no 24h average, no
 // trade times or no history. Each item here is missing something, and the tests check what the pages get instead.
@@ -42,31 +45,20 @@ const HOUR_SNAPSHOT = {
   4: { avgHighPrice: null, avgLowPrice: null },
 };
 
-let dayHasData = true;
-
-function json(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-}
-
-globalThis.fetch = (async (url: string | URL) => {
-  const u = String(url);
-  if (u.endsWith('/mapping')) return json(MAPPING);
-  if (u.endsWith('/latest')) return json({ data: LATEST });
-  if (u.endsWith('/24h')) return json(dayHasData ? { data: DAY } : {});
-  if (u.includes('/1h?timestamp=')) return json({ data: HOUR_SNAPSHOT });
-  if (u.includes('/timeseries?id=2&')) {
-    return json({ data: [{ timestamp: now - 24 * 3600, avgHighPrice: null, avgLowPrice: 420, highPriceVolume: 0, lowPriceVolume: 5 }] });
-  }
-  if (u.includes('/timeseries?')) return json({});
-  return new Response('not found', { status: 404 });
-}) as typeof fetch;
-
-const { getMovers, getFlipCandidates, getItemDetail, searchItems } = await import('./prices.js');
+const market = openMarket(memoryPriceFeed({
+  mapping: MAPPING,
+  latest: LATEST,
+  day: DAY,
+  hour: () => HOUR_SNAPSHOT,
+  timeseries: (id) => (id === 2
+    ? [{ timestamp: now - 24 * 3600, avgHighPrice: null, avgLowPrice: 420, highPriceVolume: 0, lowPriceVolume: 5 }]
+    : []),
+}));
 
 const ids = (items: { id: number }[]) => items.map((i) => i.id);
 
 test('a mover can be priced from either side, and one with no price or no price a day ago is left out', async () => {
-  const risers = (await getMovers({ minVolume: 0, minPrice: 0 })).risers!;
+  const risers = (await getMovers(market, { minVolume: 0, minPrice: 0 })).risers!;
   assert.deepEqual(ids(risers), [2, 1]);
   const sellSide = risers.find((i) => i.id === 2)!;
   assert.deepEqual([sellSide.currentPrice, sellSide.pastPrice], [500, 400]);
@@ -74,18 +66,18 @@ test('a mover can be priced from either side, and one with no price or no price 
 
 test('movers missing a margin sort last by margin and by profit per limit', async () => {
   for (const sort of ['marginAfterTax', 'profitPerLimit'] as const) {
-    const risers = (await getMovers({ minVolume: 0, minPrice: 0, sort })).risers!;
+    const risers = (await getMovers(market, { minVolume: 0, minPrice: 0, sort })).risers!;
     assert.deepEqual(ids(risers), [1, 2], sort);
   }
 });
 
 test('the mover filters drop thin volume, and staleness reads whichever side traded', async () => {
-  assert.deepEqual(ids((await getMovers({ minVolume: 1000, minPrice: 0 })).risers!), [1]);
-  assert.deepEqual(ids((await getMovers({ minVolume: 0, minPrice: 0, hideStale: true })).risers!), [2, 1]);
+  assert.deepEqual(ids((await getMovers(market, { minVolume: 1000, minPrice: 0 })).risers!), [1]);
+  assert.deepEqual(ids((await getMovers(market, { minVolume: 0, minPrice: 0, hideStale: true })).risers!), [2, 1]);
 });
 
 test('a flip needs both sides, and an item with no limit, trade times or 24h average still flips with those unknown', async () => {
-  const { items } = await getFlipCandidates({ sort: 'buy' });
+  const { items } = await getFlipCandidates(market, { sort: 'buy' });
   assert.deepEqual(ids(items), [5, 1, 4, 6]);
   const limitless = items[0]!;
   assert.deepEqual(
@@ -98,7 +90,7 @@ test('a flip needs both sides, and an item with no limit, trade times or 24h ave
 });
 
 test('each flip filter drops the rows that fail it', async () => {
-  const scan = async (filters: Parameters<typeof getFlipCandidates>[0]) => ids((await getFlipCandidates({ sort: 'buy', ...filters })).items);
+  const scan = async (filters: Partial<FlipsQuery>) => ids((await getFlipCandidates(market, { sort: 'buy', ...filters })).items);
   assert.deepEqual(await scan({ minVolume: 1 }), [1, 4, 6]);
   assert.deepEqual(await scan({ minPrice: 500 }), [5, 1]);
   assert.deepEqual(await scan({ maxPrice: 1500 }), [1, 4, 6]);
@@ -108,50 +100,43 @@ test('each flip filter drops the rows that fail it', async () => {
 });
 
 test('flips missing a value sort last on that column', async () => {
-  const missing: [NonNullable<Parameters<typeof getFlipCandidates>[0]>['sort'], number[]][] = [
+  const missing: [FlipsQuery['sort'], number[]][] = [
     ['limit', [5]], ['capital', [5]], ['age', [5]], ['realisticProfit', [5]], ['gpPerHour', [5]], ['profitPerLimit', [5]],
     ['marginVsAvg', [4, 5, 6]],
   ];
   for (const [sort, unknown] of missing) {
-    const { items } = await getFlipCandidates({ sort });
+    const { items } = await getFlipCandidates(market, { sort });
     assert.deepEqual(ids(items.slice(-unknown.length)).sort(), unknown, sort);
   }
 });
 
 test('a bankroll buys none of an item with no buy limit', async () => {
-  const { items } = await getFlipCandidates({ sort: 'realisticProfit', bankroll: 1_000_000 });
+  const { items } = await getFlipCandidates(market, { sort: 'realisticProfit', bankroll: 1_000_000 });
   const limitless = items.find((i) => i.id === 5)!;
   assert.deepEqual([limitless.affordableUnits, limitless.realisticProfit], [0, 0]);
 });
 
 test('an item page fills in what the API left out', async () => {
-  const sellSide = await getItemDetail(2, '1w');
+  const sellSide = await getItemDetail(market, 2, '1w');
   assert.deepEqual([sellSide.high, sellSide.highTime, sellSide.highAge, sellSide.price24hAgo], [null, null, null, 420]);
 
-  const unlisted = await getItemDetail(7, '1w');
+  const unlisted = await getItemDetail(market, 7, '1w');
   assert.deepEqual([unlisted.high, unlisted.low, unlisted.highTime, unlisted.lowTime, unlisted.stale], [null, null, null, null, true]);
   assert.deepEqual(unlisted.history, []);
 
-  const steady = await getItemDetail(1, '1w');
+  const steady = await getItemDetail(market, 1, '1w');
   assert.equal(steady.alchProfit, 1200 - 900 - 150, 'nature runes priced from their insta-sell price');
 });
 
 test('search prices an item that is not a mover from whichever side last traded', async () => {
-  const price = async (q: string) => (await searchItems(q))[0]?.currentPrice;
+  const price = async (q: string) => (await searchItems(market, q))[0]?.currentPrice;
   assert.equal(await price('limitless'), 2000);
   assert.equal(await price('low only'), 70);
   assert.equal(await price('untraded'), null);
   assert.equal(await price('unlisted'), null);
 });
 
-test('a 24h answer with no data reads as no volume', async () => {
-  dayHasData = false;
-  try {
-    const copy = './prices.js?no-day';
-    const fresh = (await import(copy)) as typeof import('./prices.js');
-    const steady = await fresh.getItemDetail(1, '1m');
-    assert.deepEqual([steady.volume24h, steady.avgHigh24h, steady.avgLow24h], [0, null, null]);
-  } finally {
-    dayHasData = true;
-  }
+test('an item with no 24h averages reads as no volume', async () => {
+  const unmoved = await getItemDetail(market, 3, '1m');
+  assert.deepEqual([unmoved.volume24h, unmoved.avgHigh24h, unmoved.avgLow24h], [0, null, null]);
 });

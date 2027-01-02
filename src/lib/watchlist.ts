@@ -1,22 +1,24 @@
 // Flip Helper watchlist, stored per player rather than per browser - one
-// JSON file per username, same layout as sync.ts's leagues snapshots, so the
-// same character sees the same starred items on any device.
+// JSON file per RSN, same layout as the synced data, so the same character
+// sees the same starred items on any device.
 
-import { atomicWriteFile } from './atomicWrite.js';
 import { httpError } from './errors.js';
+import { jsonFields, openStore } from './jsonStore.js';
+import type { JsonStore } from './jsonStore.js';
 import { storageKey } from './storageKey.js';
-import { dataDir, storagePathFor, readJsonOrDefault } from './jsonStore.js';
 
-const WATCHLIST_DIR = dataDir('watchlist', 'WATCHLIST_DATA_DIR');
 const MAX_WATCHLIST_ITEMS = 200;
 
-function storagePath(username: string): string {
-  return storagePathFor(WATCHLIST_DIR, storageKey(username));
+interface Watchlist {
+  itemIds: Array<number>;
 }
+
+/** Every player's watchlist, keyed by folded RSN. */
+export type WatchlistStore = JsonStore<Watchlist>;
 
 // De-dupes and drops anything that isn't a whole item id - the request body
 // is untrusted JSON from the browser.
-function parseItemIds(value: unknown): number[] {
+function parseItemIds(value: unknown): Array<number> {
   if (!Array.isArray(value)) {
     throw httpError('Invalid watchlist', 400);
   }
@@ -28,13 +30,16 @@ function parseItemIds(value: unknown): number[] {
   return unique;
 }
 
-export async function loadWatchlist(username: string): Promise<number[]> {
-  const data = await readJsonOrDefault<{ itemIds?: unknown } | null>(storagePath(username), null);
-  return data === null ? [] : parseItemIds(data.itemIds);
+export function openWatchlists(dir: string): WatchlistStore {
+  return openStore(dir, (raw) => ({ itemIds: parseItemIds(jsonFields(raw)?.itemIds) }));
 }
 
-export async function saveWatchlist(username: string, itemIds: unknown): Promise<number[]> {
+export async function loadWatchlist(store: WatchlistStore, rsn: string): Promise<Array<number>> {
+  return (await store.read(storageKey(rsn)))?.itemIds ?? [];
+}
+
+export async function saveWatchlist(store: WatchlistStore, rsn: string, itemIds: unknown): Promise<Array<number>> {
   const ids = parseItemIds(itemIds);
-  await atomicWriteFile(storagePath(username), JSON.stringify({ itemIds: ids }, null, 2));
+  await store.write(storageKey(rsn), { itemIds: ids });
   return ids;
 }

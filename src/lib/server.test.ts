@@ -49,20 +49,26 @@ test('the server answers on the port it is given and says where to reach it', as
   for (const line of logs.filter((l) => l.startsWith('Phone on LAN: '))) {
     assert.match(line, /^Phone on LAN: http:\/\/\d+\.\d+\.\d+\.\d+:\d+$/);
   }
-  assert.equal(logs.some((l) => l.includes('[auth]')), false);
+  assert.ok(logs.includes('[auth] JWT_SECRET is not set - sync requests are rejected as Unauthorized.'));
 });
 
-test('LAN mode without a JWT secret warns that sign-in is off', async () => {
+test('settings that contradict each other stop the server before it listens', async () => {
+  exits.length = 0;
   const port = await start({ LAN_MODE: '1', JWT_SECRET: undefined });
-  await until(() => logs.includes(`OSRS Tracker running at http://localhost:${port}`));
-  assert.ok(logs.includes('[auth] LAN_MODE is set but JWT_SECRET is missing - auth is disabled (guest mode).'));
+  assert.deepEqual(exits, [1]);
+  assert.ok(logs.includes('[settings] LAN_MODE needs JWT_SECRET. The server did not start.'));
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/api/health`));
+  assert.equal(logs.includes(`OSRS Tracker running at http://localhost:${port}`), false);
+  exits.length = 0;
 });
 
-test('LAN mode prints the plugin token', async () => {
+test('LAN mode prints the plugin token, and not the notice a server without a secret gives', async () => {
+  const from = logs.length;
   await start({ LAN_MODE: '1', JWT_SECRET: 'a-test-secret' });
   await until(() => logs.some((l) => l.includes('LAN mode - stable plugin/browser API token')));
   const line = logs.find((l) => l.includes('LAN mode - stable plugin/browser API token'))!;
   assert.match(line, /\n {2}[\w-]+\.[\w-]+\.[\w-]+\n/);
+  assert.equal(logs.slice(from).some((l) => l.includes('[auth]')), false);
 });
 
 test('a port already in use says how to free it', async () => {

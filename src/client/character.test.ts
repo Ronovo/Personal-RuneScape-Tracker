@@ -103,6 +103,13 @@ test('the name box starts from the name being played as and follows a switch', a
   assert.equal(byId<HTMLInputElement>(page, 'username').value, 'Lynx Titan');
 });
 
+test('a session change that keeps the name, such as signing out, leaves a typed name alone', async () => {
+  const page = await open(player('Zezima'), { osrs_current_user: 'Zezima' });
+  byId<HTMLInputElement>(page, 'username').value = 'Lynx Titan';
+  page.window.dispatchEvent(new page.window.Event('osrs-session-change'));
+  assert.equal(byId<HTMLInputElement>(page, 'username').value, 'Lynx Titan');
+});
+
 test('a lookup shows the hiscores, with unranked rows marked and names escaped', async () => {
   const page = await open(player('Lynx%20Titan'));
   await lookUp(page, ' Lynx Titan ');
@@ -252,6 +259,37 @@ test('a name that has never synced gets the setup steps on each synced tab', asy
     assert.ok(byId(page, help!).textContent!.includes(text!), help);
     assert.equal(byId(page, result!).hidden, true, result);
   }
+});
+
+test('a section synced with nothing in it shows as empty, not as never synced', async () => {
+  const page = await open(player('Zezima', {
+    quests: { body: { summary: { complete: 0, inProgress: 0, notStarted: 0 }, quests: [] } },
+    diaries: { body: { summary: { complete: 0, total: 0 }, syncedAt: '2026-10-29T18:30:00Z', areas: [] } },
+    combatachievements: { body: { summary: { points: 0, complete: 0, total: 0 }, groups: [], tasks: [] } },
+    collectionlog: { body: {
+      itemsObtained: 0, itemsAvailable: 1500, categoriesFinished: 0, categoriesAvailable: 0, syncedAt: '2026-10-29T18:30:00Z', groups: [],
+    } },
+  }));
+  await lookUp(page, 'Zezima');
+  assert.equal(byId(page, 'status').textContent, '');
+  for (const [help, result, list, text] of [
+    ['questSyncHelp', 'questResult', 'questList', 'Synced, with no quests.'],
+    ['diarySyncHelp', 'diaryResult', 'diaryAreas', 'Synced, with no achievement diaries.'],
+    ['caSyncHelp', 'caResult', 'caTaskList', 'Synced, with no combat achievements.'],
+    ['clSyncHelp', 'clResult', 'groups', 'Synced, with no collection log entries.'],
+  ] as const) {
+    assert.equal(byId(page, help).hidden, true, help);
+    assert.equal(byId(page, result).hidden, false, result);
+    assert.equal(byId(page, list).textContent?.trim(), text, list);
+  }
+  assert.deepEqual(
+    [byId(page, 'questsComplete').textContent, byId(page, 'diariesComplete').textContent, byId(page, 'caComplete').textContent,
+      byId(page, 'itemsObtained').textContent],
+    ['0', '0', '0', '0 / 1,500']);
+  assert.equal(byId(page, 'gridTitle').textContent, '');
+
+  pick(page, 'groupTabs', 'Completed');
+  assert.equal(byId(page, 'groups').textContent, 'Synced, with no collection log entries.');
 });
 
 test('a failed lookup or tab says why', async () => {

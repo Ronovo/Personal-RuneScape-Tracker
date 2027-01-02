@@ -1,124 +1,58 @@
-import { API_TOKEN_KEY, escapeHtml, fetchJson, storageGet, storageRemove, storageSet } from './format.js';
+// The account routes: signing in, resetting a password, minting a plugin token, and the header's account controls.
 
-export type AuthStatus = {
-  mode: 'guest' | 'public' | 'lan';
-  accounts: boolean;
-  // LAN posture only: the wildcard token this host mints. The browser stores it
-  // automatically (same-origin on a LAN host) so no one has to paste it.
-  lanToken?: string;
-  portfolio?: boolean;
-  portfolioUrl?: string;
-};
+import { escapeHtml } from './format.js';
+import { fetchJson, sendJson, setToken } from './http.js';
+import type { Account } from './session.js';
 
-export type AuthUser = {
-  id: string;
-  username: string;
-  rsns: string[];
-};
-
-let cachedStatus: AuthStatus | null = null;
-
-// What a page assumes when /api/auth/status can't be read.
-const GUEST_STATUS: AuthStatus = { mode: 'guest', accounts: false };
-
-export async function loadAuthStatus(): Promise<AuthStatus> {
-  if (cachedStatus) return cachedStatus;
-  try {
-    const res = await fetch('/api/auth/status');
-    const contentType = res.headers.get('content-type') ?? '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      cachedStatus = GUEST_STATUS;
-      return cachedStatus;
-    }
-    cachedStatus = (await res.json()) as AuthStatus;
-    return cachedStatus;
-  } catch {
-    cachedStatus = GUEST_STATUS;
-    return cachedStatus;
-  }
-}
-
-export function getStoredToken(): string {
-  return storageGet('local', API_TOKEN_KEY)?.trim() ?? '';
-}
-
-export function setStoredToken(token: string): boolean {
-  const trimmed = token.trim();
-  if (trimmed) storageSet('local', API_TOKEN_KEY, trimmed);
-  else storageRemove('local', API_TOKEN_KEY);
-  // Read back rather than trusting the write: a store that silently drops
-  // values would otherwise leave the caller thinking the token was saved.
-  return getStoredToken() === trimmed;
-}
-
-type SignIn = { token: string; user: AuthUser };
-
-async function postJson<T>(url: string, body: unknown): Promise<T> {
-  const { ok, data } = await fetchJson<T & { error?: string }>(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!ok) {
-    throw new Error(data.error ?? 'Request failed');
-  }
-  return data;
-}
-
-async function signIn(url: string, body: unknown): Promise<SignIn> {
-  const data = await postJson<{ token?: string; user?: AuthUser }>(url, body);
-  if (!data.token || !data.user) {
+async function signIn(url: string, body: unknown): Promise<void> {
+  const { token } = await sendJson<{ token?: string }>('POST', url, body);
+  if (!token) {
     throw new Error('Sign in failed');
   }
-  setStoredToken(data.token);
-  return { token: data.token, user: data.user };
+  setToken(token);
 }
 
-export function registerAccount(username: string, password: string, question: string, answer: string): Promise<SignIn> {
+export function registerAccount(username: string, password: string, question: string, answer: string): Promise<void> {
   return signIn('/api/auth/register', { username, password, question, answer });
 }
 
-export function loginAccount(username: string, password: string): Promise<SignIn> {
+export function loginAccount(username: string, password: string): Promise<void> {
   return signIn('/api/auth/login', { username, password });
 }
 
 /** Trades the one-time code the portfolio login callback put in the URL for this app's API token. */
-export async function portfolioLogin(code: string): Promise<AuthUser> {
-  return (await signIn('/api/auth/portfolio', { code })).user;
+export function portfolioLogin(code: string): Promise<void> {
+  return signIn('/api/auth/portfolio', { code });
 }
 
 /** The portfolio username of a first portfolio login waiting for the player to choose an account. */
 export async function portfolioPending(code: string): Promise<string> {
-  return (await postJson<{ username: string }>('/api/auth/portfolio/pending', { code })).username;
+  return (await sendJson<{ username: string }>('POST', '/api/auth/portfolio/pending', { code })).username;
 }
 
-export function linkPortfolioAccount(code: string, username: string, password: string): Promise<SignIn> {
+export function linkPortfolioAccount(code: string, username: string, password: string): Promise<void> {
   return signIn('/api/auth/portfolio/link', { code, username, password });
 }
 
-export function newPortfolioAccount(code: string): Promise<SignIn> {
+export function newPortfolioAccount(code: string): Promise<void> {
   return signIn('/api/auth/portfolio/new', { code });
 }
 
 export async function resetQuestion(username: string): Promise<string> {
-  return (await postJson<{ question: string }>('/api/auth/reset-question', { username })).question;
+  return (await sendJson<{ question: string }>('POST', '/api/auth/reset-question', { username })).question;
 }
 
 export async function resetPassword(username: string, answer: string, password: string): Promise<void> {
-  await postJson('/api/auth/reset-password', { username, answer, password });
-}
-
-export async function fetchMe(): Promise<AuthUser | null> {
-  const { ok, data } = await fetchJson<AuthUser & { error?: string }>('/api/auth/me');
-  return ok ? data : null;
+  await sendJson('POST', '/api/auth/reset-password', { username, answer, password });
 }
 
 export async function mintPluginToken(): Promise<string> {
-  const { ok, data } = await fetchJson<{ token?: string; error?: string }>('/api/auth/token', { method: 'POST' });
-  if (!ok || !data.token) {
-    throw new Error(data.error ?? 'Could not mint a plugin token');
+  const failed = 'Could not mint a plugin token';
+  const data = await fetchJson<{ token?: string }>('/api/auth/token', { method: 'POST' }, failed);
+  if (!data.token) {
+    throw new Error(failed);
   }
-  setStoredToken(data.token);
+  setToken(data.token);
   return data.token;
 }
 
@@ -137,6 +71,8 @@ export async function copyText(text: string): Promise<void> {
   document.body.removeChild(ta);
 }
 
+export const AUTH_MESSAGE_HTML = '<p id="authMessage" class="auth-message" hidden></p>';
+
 export function authLinksHtml(portfolio = false): string {
   return `
     <div id="authPanel" class="auth-panel">
@@ -145,7 +81,7 @@ export function authLinksHtml(portfolio = false): string {
         ${portfolio ? '<button id="authPortfolioBtn" type="button">Log in with portfolio account</button>' : ''}
         <button id="authRegisterBtn" type="button">Register</button>
       </span>
-      <p id="authMessage" class="auth-message" hidden></p>
+      ${AUTH_MESSAGE_HTML}
     </div>`;
 }
 
@@ -167,27 +103,31 @@ export function portfolioName(portfolioUrl: string): Promise<string | null> {
 }
 
 /** Sends the browser through portfolio login, and relabels the button "Log in as <name>" once the portfolio says who that is. */
-export function wirePortfolioButton(btn: HTMLElement, portfolioUrl: string | undefined): void {
+export function wirePortfolioButton(btn: HTMLElement, portfolioUrl: string): void {
   btn.addEventListener('click', () => {
     location.href = '/sso/login';
   });
-  if (!portfolioUrl) return;
   void portfolioName(portfolioUrl).then((name) => {
-    if (name) btn.textContent = `Log in as ${name}`;
+    if (name) {
+      btn.textContent = `Log in as ${name}`;
+    }
   });
 }
 
 // An RSN is claimed by syncing from the plugin while logged into that
 // character - that sync carries the Jagex accountHash, which is the only
 // ownership proof this app can get. There is deliberately no browser-side way
-// to claim a name, so this is a status readout, not a control.
-export function accountChipHtml(user: AuthUser, playingAsClaimed = false): string {
+// to claim a name, so the claim is a status readout; giving it up is the one control.
+export const COPY_TOKEN_LABEL = 'Copy plugin token';
+export const COPY_TOKEN_BUTTON_HTML = `<button id="authCopyTokenBtn" type="button">${COPY_TOKEN_LABEL}</button>`;
+
+export function accountChipHtml(user: Account, playingAsClaimed = false): string {
   const claimStatus = playingAsClaimed
-    ? '<span class="session-claim is-claimed">Claimed</span>'
+    ? '<span class="session-claim is-claimed">Claimed</span><button id="authReleaseBtn" type="button">Release</button>'
     : '<span class="session-claim" title="Sync from the plugin while logged into this character to claim it.">Sync to claim</span>';
   return `
     <span class="session-account">Signed in as <strong>${escapeHtml(user.username)}</strong></span>
-    <button id="authCopyTokenBtn" type="button">Copy plugin token</button>
+    ${COPY_TOKEN_BUTTON_HTML}
     ${claimStatus}
     <button id="authSignOutBtn" type="button">Sign out</button>`;
 }

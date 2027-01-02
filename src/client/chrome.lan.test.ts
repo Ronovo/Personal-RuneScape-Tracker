@@ -34,8 +34,9 @@ test('copying says so when it fails, and a second click while copying does nothi
   clipboard(page);
   await runScript(page, './chrome.js');
   const button = byId<HTMLButtonElement>(page, 'authCopyTokenBtn');
-  click(page, 'authCopyTokenBtn');
-  click(page, 'authCopyTokenBtn');
+  button.click();
+  assert.equal(button.disabled, true);
+  button.click();
   await settle();
   assert.equal(page.requests.filter((r) => r.url === '/api/auth/token').length, 1);
   assert.equal(button.textContent, 'Copy failed');

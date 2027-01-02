@@ -1,30 +1,28 @@
 import express from 'express';
 import type { Request, Response, NextFunction, Express } from 'express';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fetchHiscores } from './hiscores.js';
-import { clamp, getMovers, searchItems, getItemDetail, getFlipCandidates, normalizeRange } from './prices.js';
-import { fetchCollectionLog } from './collectionlog.js';
-import { acceptLeaguesSync, acceptSectionSync, assertAllowedUsername } from './sync.js';
-import type { SyncSection } from './sync.js';
-import { requirePlayerDataAuth } from './auth.js';
-import {
-  authBankrolls, authLogin, authMe, authMintToken, authRegister, authResetPassword, authResetQuestion,
-  authStatus,
-} from './authRoutes.js';
-import { authPortfolio, authPortfolioLink, authPortfolioNew, authPortfolioPending, ssoCallback, ssoLogin } from './portfolio.js';
-import { fetchQuestProgress } from './quests.js';
-import { fetchDiaryProgress } from './diaries.js';
-import { fetchCombatAchievements } from './combatachievements.js';
-import { fetchLeaguesTasks } from './leaguetasks.js';
-import { loadWatchlist, saveWatchlist } from './watchlist.js';
-import { errorStatus, errorMessage, isHttpError } from './errors.js';
-import { FLIP_SORTS, GE_VIEWS, MEMBERS_FILTERS } from '../shared/types.js';
-import type { SortDir } from '../shared/types.js';
-import { MOVERS_SORTS } from './types.js';
+import { upstreamFetch } from './http.js';
+import { wikiPriceFeed } from './priceFeed.js';
+import type { PriceFeed } from './priceFeed.js';
+import { getMovers, searchItems, getItemDetail, getFlipCandidates, normalizeRange, openMarket } from './prices.js';
+import { SECTION_KEYS, SECTIONS } from './sections.js';
+import { acceptSync, openSyncStore, readSection } from './sync.js';
+import { extractBearerToken } from './auth.js';
+import { accountRoutes, authRoutes } from './authRoutes.js';
+import { openPlayerAccess } from './playerAccess.js';
+import { portfolioRoutes } from './portfolio.js';
+import type { Settings } from './settings.js';
+import { openAccounts } from './accounts.js';
+import { loadWatchlist, openWatchlists, saveWatchlist } from './watchlist.js';
+import { httpError, isHttpError } from './errors.js';
+import { readFlipsQuery } from '../shared/flipsQuery.js';
+import { readMoversQuery } from '../shared/moversQuery.js';
+import { clamp, membersFilter, num, queryString } from '../shared/queryValues.js';
 import { securityHeaders } from './securityHeaders.js';
 import { loadJsonAsset } from './jsonStore.js';
-import { apiRateLimit, authRateLimit } from './rateLimit.js';
+import { authRateLimit, rateLimit } from './rateLimit.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const COVERAGE_DIR = path.join(__dirname, '..', '..', 'coverage');
@@ -36,39 +34,6 @@ const APP_VERSION: string = loadJsonAsset<{ version?: string }>(
   path.join('..', '..', 'package.json'),
 /* c8 ignore next - package.json always has a version */
 ).version ?? 'unknown';
-
-// Query params come in as strings; NaN should fall back rather than leak into filters.
-function num<T>(value: unknown, fallback: T): number | T {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-// Same as num(), but treats an omitted or empty-string query param as "not
-// provided" too, instead of coercing '' to NaN and falling back anyway - the
-// distinction matters for callers who need to tell "absent" from "explicit 0".
-function numOrFallback<T>(value: unknown, fallback: T): number | T {
-  return value === undefined || value === '' ? fallback : num(value, fallback);
-}
-
-// Express query strings/enum params are untyped; anything not in the
-// whitelist falls back to a known-good default.
-function whitelisted<T>(value: unknown, allowed: readonly T[], fallback: T): T {
-  return allowed.includes(value as T) ? (value as T) : fallback;
-}
-
-const PAGE_SIZES = [5, 10, 25, 50];
-
-function membersFilter(value: unknown): (typeof MEMBERS_FILTERS)[number] {
-  return whitelisted(value, MEMBERS_FILTERS, 'all');
-}
-
-// Express hands back a string, an array of strings, or a nested object,
-// depending on what the caller put in the query string. Only the first is a
-// value here; String()-ing the others yields '[object Object]' or a joined
-// list, which then gets searched for or parsed as if the caller meant it.
-function queryString(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
 
 // body-parser tags its own failures; without this they reach the client as
 // whatever JSON.parse said, which is internal parser detail.
@@ -98,27 +63,41 @@ export function jsonErrors(err: unknown, _req: Request, res: Response, next: Nex
   // Anything not tagged with httpError() is a crash: log it in full and tell
   // the client nothing, because its message is a filesystem path or a parser
   // internal. A tagged error carries a sentence written for the caller,
-  // whatever its status - "Account auth is not enabled on this server" (501)
-  // is the answer to the request, not a leak.
+  // whatever its status - "Hiscores lookup failed" (502) is the answer to the
+  // request, not a leak.
   if (!isHttpError(err)) {
     console.error(err);
     res.status(500).json({ error: 'Internal error' });
     return;
   }
 
-  const status = errorStatus(err);
-  if (status >= 500) {
+  if (err.statusCode >= 500) {
     console.error(err);
   }
-  res.status(status).json({ error: errorMessage(err) });
+  res.status(err.statusCode).json({ error: err.message });
 }
 
-async function playerDataAuth(req: Request, username: string): Promise<void> {
-  await requirePlayerDataAuth(req);
-  assertAllowedUsername(req, username);
+function notFound(_req: Request, res: Response): void {
+  res.status(404).json({ error: 'Not found' });
 }
 
-export function createApp({ coverageDir = COVERAGE_DIR }: { coverageDir?: string } = {}): Express {
+export interface AppOptions {
+  coverageDir?: string;
+  /** Where prices come from. The OSRS Wiki unless a test hands in its own. */
+  priceFeed?: PriceFeed;
+}
+
+export function createApp(settings: Settings, { coverageDir = COVERAGE_DIR, priceFeed }: AppOptions = {}): Express {
+  const fetchUpstream = upstreamFetch(settings.wikiContact);
+  const market = openMarket(priceFeed ?? wikiPriceFeed(fetchUpstream));
+  const synced = openSyncStore(settings.syncDir);
+  const watchlists = openWatchlists(settings.watchlistDir);
+  const accounts = openAccounts(settings.usersDir);
+  const access = openPlayerAccess(settings, accounts.records, [synced, watchlists]);
+  const auth = authRoutes(settings, accounts, access);
+  const account = accountRoutes(settings, accounts);
+  const portfolio = portfolioRoutes(settings, accounts);
+
   const app = express();
   app.disable('x-powered-by');
 
@@ -126,15 +105,14 @@ export function createApp({ coverageDir = COVERAGE_DIR }: { coverageDir?: string
   // TRUST_PROXY=1 (hop count) or a preset like "loopback" for the documented
   // reverse-proxy deployment. Left unset, req.ip stays the socket address and
   // req.secure stays false, which is correct for a direct LAN host.
-  const trustProxy = process.env.TRUST_PROXY?.trim();
-  if (trustProxy) {
-    app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+  if (settings.trustProxy !== null) {
+    app.set('trust proxy', settings.trustProxy);
   }
 
   // The test coverage reports. Their pages run inline scripts, so they are served ahead of the client's CSP.
   app.use('/coverage', express.static(coverageDir));
 
-  app.use(securityHeaders);
+  app.use(securityHeaders(settings.posture === 'public' && settings.portfolio ? settings.portfolio.url : null));
   app.use(express.json({ limit: '1mb' }));
 
   // Ahead of the rate limiter so uptime checks are never throttled. The version
@@ -143,140 +121,88 @@ export function createApp({ coverageDir = COVERAGE_DIR }: { coverageDir?: string
     res.json({ ok: true, version: APP_VERSION });
   });
 
-  app.use('/api', apiRateLimit());
+  app.use('/api', rateLimit(settings.rateLimit));
 
-  const authLimiter = authRateLimit();
-  app.get('/api/auth/status', authStatus);
-  app.post('/api/auth/register', authLimiter, authRegister);
-  app.post('/api/auth/login', authLimiter, authLogin);
-  app.post('/api/auth/token', authLimiter, authMintToken);
-  app.get('/api/auth/me', authMe);
-  app.post('/api/auth/portfolio', authLimiter, authPortfolio);
-  app.post('/api/auth/portfolio/pending', authLimiter, authPortfolioPending);
-  app.post('/api/auth/portfolio/link', authLimiter, authPortfolioLink);
-  app.post('/api/auth/portfolio/new', authLimiter, authPortfolioNew);
-  app.post('/api/auth/bankrolls', authBankrolls);
-  app.post('/api/auth/reset-question', authLimiter, authResetQuestion);
-  app.post('/api/auth/reset-password', authLimiter, authResetPassword);
-  app.get('/sso/login', ssoLogin);
-  app.post('/sso/callback', express.urlencoded({ extended: false, limit: '16kb' }), ssoCallback);
+  const authLimiter = authRateLimit(settings.authRateLimit);
+  app.get('/api/auth/status', auth.authStatus);
+  app.post('/api/auth/register', authLimiter, account.authRegister);
+  app.post('/api/auth/login', authLimiter, account.authLogin);
+  app.post('/api/auth/token', authLimiter, auth.authMintToken);
+  app.get('/api/auth/me', auth.authMe);
+  app.post('/api/auth/release', auth.authRelease);
+  app.post('/api/auth/bankrolls', auth.authBankrolls);
+  app.post('/api/auth/reset-question', authLimiter, account.authResetQuestion);
+  app.post('/api/auth/reset-password', authLimiter, account.authResetPassword);
+  if (portfolio) {
+    app.post('/api/auth/portfolio', authLimiter, portfolio.authPortfolio);
+    app.post('/api/auth/portfolio/pending', authLimiter, portfolio.authPortfolioPending);
+    app.post('/api/auth/portfolio/link', authLimiter, portfolio.authPortfolioLink);
+    app.post('/api/auth/portfolio/new', authLimiter, portfolio.authPortfolioNew);
+    app.get('/sso/login', portfolio.ssoLogin);
+    app.post('/sso/callback', express.urlencoded({ extended: false, limit: '16kb' }), portfolio.ssoCallback);
+  } else {
+    app.use('/sso', notFound);
+  }
 
   app.get('/api/hiscores/:username', async (req, res) => {
-    const data = await fetchHiscores(String(req.params.username));
+    const data = await fetchHiscores(fetchUpstream, String(req.params.username));
     res.json(data);
   });
 
-  // 24h risers/fallers. Enums are whitelisted; empty maxPrice means no cap.
   app.get('/api/ge/movers', async (req, res) => {
-    const minVolume = num(req.query.minVolume, 500);
-    const minPrice = num(req.query.minPrice, 50);
-    const maxPrice = numOrFallback(req.query.maxPrice, Infinity);
-    const maxAgeMinutes = numOrFallback(req.query.maxAgeMinutes, Infinity);
-    const hideStale = req.query.hideStale === '1' || req.query.hideStale === 'true';
-    const membersOnly = membersFilter(req.query.membersOnly);
-    const sort = whitelisted(req.query.sort, MOVERS_SORTS, 'pctChange');
-    const sortDir: SortDir = req.query.sortDir === 'asc' ? 'asc' : 'desc';
-    const limit = clamp(num(req.query.limit, 25), 1, 50);
-    const view = whitelisted(req.query.view, GE_VIEWS, 'risers');
-    const seed = typeof req.query.seed === 'string' ? req.query.seed.slice(0, 64) : '';
-    const data = await getMovers({
-      minVolume, minPrice, maxPrice, maxAgeMinutes, hideStale, membersOnly, sort, sortDir, limit, view, seed
-    });
-    res.json(data);
+    res.json(await getMovers(market, readMoversQuery(req.query)));
   });
 
-  // Item detail. Unknown range values fall back to 1w via normalizeRange.
   app.get('/api/ge/item/:id', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) {
-      res.status(400).json({ error: 'Invalid item id' });
-      return;
+      throw httpError('Invalid item id', 400);
     }
-    const data = await getItemDetail(id, normalizeRange(req.query.range));
+    const data = await getItemDetail(market, id, normalizeRange(req.query.range));
     res.json(data);
   });
 
   app.get('/api/ge/search', async (req, res) => {
-    const results = await searchItems(queryString(req.query.q), membersFilter(req.query.membersOnly),
+    const results = await searchItems(market, queryString(req.query.q), membersFilter(req.query.membersOnly),
       clamp(num(req.query.limit, 25), 1, 50));
     res.json(results);
   });
 
   app.post('/api/sync/leagues', async (req, res) => {
-    await acceptLeaguesSync(req);
+    await acceptSync(synced, access, extractBearerToken(req), req.body);
     res.status(200).json({ ok: true });
   });
 
-  const SECTION_ROUTES: { path: string; section: SyncSection }[] = [
-    { path: '/api/sync/tasks', section: 'completedTasks' },
-    { path: '/api/sync/quests', section: 'quests' },
-    { path: '/api/sync/collectionlog', section: 'collectionLog' },
-    { path: '/api/sync/diaries', section: 'achievementDiary' },
-    { path: '/api/sync/combatachievements', section: 'combatAchievements' },
-  ];
-  for (const { path: routePath, section } of SECTION_ROUTES) {
-    app.post(routePath, async (req, res) => {
-      await acceptSectionSync(req, section);
+  // Each section has a route the plugin posts it to alone, and one its tab reads it from.
+  for (const key of SECTION_KEYS) {
+    app.post(SECTIONS[key].syncPath, async (req, res) => {
+      await acceptSync(synced, access, extractBearerToken(req), req.body, [key]);
       res.status(200).json({ ok: true });
     });
-  }
-
-  // A player's synced data, read from the Ronovo's Sync Tool plugin sync. 404 if the player hasn't synced it.
-  const PLAYER_ROUTES: { path: string; fetch: (username: string) => Promise<unknown> }[] = [
-    { path: '/api/collectionlog/:username', fetch: fetchCollectionLog },
-    { path: '/api/quests/:username', fetch: fetchQuestProgress },
-    { path: '/api/diaries/:username', fetch: fetchDiaryProgress },
-    { path: '/api/combatachievements/:username', fetch: fetchCombatAchievements },
-    { path: '/api/leagues/:username', fetch: fetchLeaguesTasks },
-  ];
-  for (const { path: routePath, fetch } of PLAYER_ROUTES) {
-    app.get(routePath, async (req, res) => {
+    app.get(SECTIONS[key].readPath, async (req, res) => {
       const username = String(req.params.username);
-      await playerDataAuth(req, username);
-      res.json(await fetch(username));
+      await access.mayRead(extractBearerToken(req), username);
+      res.json(await readSection(synced, key, username));
     });
   }
 
-  // Flip Helper scanner. `ids` bypasses filters (watchlist / GE deep-link).
   app.get('/api/ge/flips', async (req, res) => {
-    const minVolume = num(req.query.minVolume, 0);
-    const minPrice = num(req.query.minPrice, 0);
-    const maxPrice = numOrFallback(req.query.maxPrice, Infinity);
-    const minMargin = num(req.query.minMargin, 0);
-    const minRoi = num(req.query.minRoi, 0);
-    const minMarginVsAvg = num(req.query.minMarginVsAvg, 0);
-    const maxAgeMinutes = numOrFallback(req.query.maxAgeMinutes, Infinity);
-    const membersOnly = membersFilter(req.query.membersOnly);
-    const bankroll = numOrFallback(req.query.bankroll, null);
-    const sort = whitelisted(req.query.sort, FLIP_SORTS, 'profitPerLimit');
-    const sortDir: SortDir = req.query.sortDir === 'asc' ? 'asc' : 'desc';
-    const pageSizeRaw = num(req.query.pageSize, 50);
-    const pageSize = whitelisted(pageSizeRaw, PAGE_SIZES, 50);
-    const page = Math.max(1, Math.floor(num(req.query.page, 1)));
-    const idsParam = queryString(req.query.ids);
-    const ids = idsParam ? idsParam.split(',').map(Number).filter(Number.isInteger) : null;
-    const maxCapital = numOrFallback(req.query.maxCapital, null);
-    const name = typeof req.query.name === 'string' && req.query.name.trim() ? req.query.name : undefined;
-    const data = await getFlipCandidates({
-      minVolume, minPrice, maxPrice, minMargin, minRoi, minMarginVsAvg, maxAgeMinutes,
-      membersOnly, bankroll, sort, sortDir, page, pageSize, ids, maxCapital, name
-    });
-    res.json(data);
+    res.json(await getFlipCandidates(market, readFlipsQuery(req.query)));
   });
 
   // Flip Helper watchlist, keyed by character name. Same bearer token as the
   // player GETs above: required once JWT_SECRET is set, open on a guest host.
   app.get('/api/watchlist/:username', async (req, res) => {
     const username = String(req.params.username);
-    await playerDataAuth(req, username);
-    const itemIds = await loadWatchlist(username);
+    await access.mayRead(extractBearerToken(req), username);
+    const itemIds = await loadWatchlist(watchlists, username);
     res.json({ itemIds });
   });
 
   app.put('/api/watchlist/:username', async (req, res) => {
     const username = String(req.params.username);
-    await playerDataAuth(req, username);
-    const itemIds = await saveWatchlist(username, req.body?.itemIds);
+    await access.mayRead(extractBearerToken(req), username);
+    const itemIds = await saveWatchlist(watchlists, username, req.body?.itemIds);
     res.json({ itemIds });
   });
 
@@ -284,9 +210,7 @@ export function createApp({ coverageDir = COVERAGE_DIR }: { coverageDir?: string
   // static file. Without this it falls through to express.static, misses, and
   // Express answers with an HTML 404 - which the browser client reports as
   // "Server returned HTML instead of JSON. Stop the running tracker...".
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'Not found' });
-  });
+  app.use('/api', notFound);
 
   app.use(express.static(path.join(__dirname, '..', '..', 'public')));
 

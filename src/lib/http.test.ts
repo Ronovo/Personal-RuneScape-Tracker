@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cachedByKey, makeCacheSlot } from './http.js';
+import { cachedByKey, makeCacheSlot, upstreamFetch } from './http.js';
 
-test('upstream calls name the contact a deployer sets, or the project repo', async () => {
+test('upstream calls name the contact in their User-Agent', async () => {
   const realFetch = globalThis.fetch;
   const agents: (string | null)[] = [];
   globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
@@ -10,22 +10,11 @@ test('upstream calls name the contact a deployer sets, or the project repo', asy
     return new Response('{}');
   }) as typeof fetch;
   try {
-    let copy = 0;
-    for (const contact of ['  ops@example.test  ', '   ', undefined]) {
-      if (contact === undefined) delete process.env.WIKI_API_CONTACT;
-      else process.env.WIKI_API_CONTACT = contact;
-      const { fetchWithUserAgent } = (await import(`./http.js?copy=${++copy}`)) as typeof import('./http.js');
-      await fetchWithUserAgent('https://prices.example.test/latest');
-    }
+    await upstreamFetch('ops@example.test')('https://prices.example.test/latest');
   } finally {
     globalThis.fetch = realFetch;
-    delete process.env.WIKI_API_CONTACT;
   }
-  assert.deepEqual(agents, [
-    'osrs-tracker (+ops@example.test)',
-    'osrs-tracker (+https://github.com/Ronovo/Personal-RuneScape-Tracker)',
-    'osrs-tracker (+https://github.com/Ronovo/Personal-RuneScape-Tracker)',
-  ]);
+  assert.deepEqual(agents, ['osrs-tracker (+ops@example.test)']);
 });
 
 // Both cachedByKey and makeCacheSlot key their TTL check off Date.now(), so
@@ -46,24 +35,29 @@ async function withMockedNow<T>(fn: (advanceMs: (ms: number) => void) => T | Pro
   }
 }
 
-test('makeCacheSlot returns null until set, then the cached value within the TTL', async () => {
-  await withMockedNow(() => {
-    const slot = makeCacheSlot<string>(1000);
-    assert.equal(slot.get(), null);
-    slot.set('value');
-    assert.equal(slot.get(), 'value');
+test('makeCacheSlot fetches once, then again only when the value is older than the TTL', async () => {
+  await withMockedNow(async (advanceMs) => {
+    let fetches = 0;
+    const slot = makeCacheSlot(1000, async () => ++fetches);
+    assert.equal(await slot(), 1);
+    advanceMs(999);
+    assert.equal(await slot(), 1);
+    advanceMs(2);
+    assert.equal(await slot(), 2);
   });
 });
 
-test('makeCacheSlot expires the cached value once the TTL has elapsed', async () => {
-  await withMockedNow((advanceMs) => {
-    const slot = makeCacheSlot<string>(1000);
-    slot.set('value');
-    advanceMs(999);
-    assert.equal(slot.get(), 'value');
-    advanceMs(2);
-    assert.equal(slot.get(), null);
+test('makeCacheSlot keeps nothing from a fetch that failed', async () => {
+  let fail = true;
+  const slot = makeCacheSlot(1000, async () => {
+    if (fail) {
+      throw new Error('down');
+    }
+    return 'value';
   });
+  await assert.rejects(slot(), /down/);
+  fail = false;
+  assert.equal(await slot(), 'value');
 });
 
 test('cachedByKey only calls the fetcher once while the entry is still fresh', async () => {

@@ -1,7 +1,7 @@
 import {
   fmt, escapeHtml, syncHelpHtml, wireFilterGroup, markNarrowedDimensions, el} from '../format.js';
 import type { QuestProgressData, QuestWithMeta, QuestState } from '../../shared/api.js';
-import { loadSyncedTab } from './context.js';
+import { loadSyncedTab, syncedEmptyText } from '../syncedTab.js';
 import type { CharacterTabContext } from './context.js';
 
 const QUEST_SYNC_HELP_HTML = syncHelpHtml(
@@ -85,7 +85,8 @@ function renderQuestList(): void {
   );
 
   if (!quests.length) {
-    listEl.innerHTML = '<li class="status">No quests match this filter.</li>';
+    const why = questsData.length ? 'No quests match this filter.' : syncedEmptyText('quests');
+    listEl.innerHTML = `<li class="status">${why}</li>`;
     return;
   }
 
@@ -129,6 +130,7 @@ let selectFilterDimension: (key: QuestFilterDimension) => void;
 
 export function initQuestsTab(refs: QuestsTabRefs): void {
   syncHelpEl = refs.syncHelpEl;
+  syncHelpEl.innerHTML = QUEST_SYNC_HELP_HTML;
   resultEl = refs.resultEl;
   listEl = refs.listEl;
   questFilterTabsEl = refs.filterTabsEl;
@@ -152,10 +154,9 @@ export function initQuestsTab(refs: QuestsTabRefs): void {
 export function loadQuests(username: string, ctx: CharacterTabContext): Promise<void> {
   return loadSyncedTab<QuestProgressData>({
     url: `/api/quests/${encodeURIComponent(username)}`,
-    ctx,
+    ...ctx,
     resultEl,
     syncHelpEl,
-    syncHelpHtml: QUEST_SYNC_HELP_HTML,
     errorText: 'Failed to load quests',
     render: renderQuests,
   });

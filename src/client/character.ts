@@ -2,10 +2,11 @@
 // Skills/bosses/minigames come from Jagex; Quests, Diaries, Combat
 // Achievements, and Collection Log come from the RuneLite plugin sync.
 
-import { fmt, fetchJson, errorMessage, onEnterOrClick, latestRequest, el } from './format.js';
-import { prefillUsername, SESSION_CHANGE_EVENT } from './identity.js';
+import { fmt, onEnterOrClick, latestRequest, el } from './format.js';
+import { loadPageData } from './pageLoad.js';
+import { followPlayingAs } from './session.js';
 import './chrome.js';
-import type { HiscoresData, ApiErrorBody } from '../shared/api.js';
+import type { HiscoresData } from '../shared/api.js';
 import { renderSkills, renderScored } from './character/hiscores.js';
 import { initQuestsTab, loadQuests } from './character/quests.js';
 import { initDiariesTab, loadDiaries } from './character/diaries.js';
@@ -17,7 +18,7 @@ const searchBtn = el('searchBtn');
 const statusEl = el('status');
 const resultEl = el('result');
 
-prefillUsername(usernameInput);
+followPlayingAs(usernameInput);
 
 initQuestsTab({
   syncHelpEl: el('questSyncHelp'),
@@ -68,43 +69,35 @@ const startSearch = latestRequest();
 async function search(): Promise<void> {
   const username = usernameInput.value.trim();
   if (!username) return;
-  const isCurrent = startSearch();
-
-  statusEl.textContent = 'Loading...';
-  statusEl.classList.remove('error');
+  const tabCtx = { statusEl, isCurrent: startSearch() };
   resultEl.hidden = true;
 
-  const tabCtx = { statusEl, isCurrent };
+  const drawn = await loadPageData<HiscoresData>({
+    ...tabCtx,
+    url: `/api/hiscores/${encodeURIComponent(username)}`,
+    loadingText: 'Loading...',
+    errorText: 'Lookup failed',
+    render: (data) => {
+      el('combatLevel').textContent = String(data.combatLevel);
+      el('totalLevel').textContent = fmt(data.totalLevel);
+      el('totalXp').textContent = fmt(data.totalXp);
 
-  try {
-    const { ok, data } = await fetchJson<HiscoresData & ApiErrorBody>(`/api/hiscores/${encodeURIComponent(username)}`);
-    if (!isCurrent()) return;
-    if (!ok) throw new Error(data.error || 'Lookup failed');
+      el('tab-skills').innerHTML = renderSkills(data.skills);
+      el('tab-bosses').innerHTML = renderScored(data.bosses, 'Boss');
+      el('tab-minigames').innerHTML = renderScored(data.minigames, 'Minigame');
+      el('tab-clues').innerHTML = renderScored(data.others, 'Activity');
 
-    el('combatLevel').textContent = String(data.combatLevel);
-    el('totalLevel').textContent = fmt(data.totalLevel);
-    el('totalXp').textContent = fmt(data.totalXp);
+      resultEl.hidden = false;
+    },
+  });
+  if (!drawn) return;
 
-    el('tab-skills').innerHTML = renderSkills(data.skills);
-    el('tab-bosses').innerHTML = renderScored(data.bosses, 'Boss');
-    el('tab-minigames').innerHTML = renderScored(data.minigames, 'Minigame');
-    el('tab-clues').innerHTML = renderScored(data.others, 'Activity');
-
-    statusEl.textContent = '';
-    resultEl.hidden = false;
-
-    await Promise.all([
-      loadQuests(username, tabCtx),
-      loadDiaries(username, tabCtx),
-      loadCombatAchievements(username, tabCtx),
-      loadCollectionLog(username, tabCtx),
-    ]);
-  } catch (err) {
-    if (!isCurrent()) return;
-    statusEl.textContent = errorMessage(err, 'Lookup failed');
-    statusEl.classList.add('error');
-  }
+  await Promise.all([
+    loadQuests(username, tabCtx),
+    loadDiaries(username, tabCtx),
+    loadCombatAchievements(username, tabCtx),
+    loadCollectionLog(username, tabCtx),
+  ]);
 }
 
 onEnterOrClick(usernameInput, searchBtn, () => void search());
-window.addEventListener(SESSION_CHANGE_EVENT, () => prefillUsername(usernameInput));

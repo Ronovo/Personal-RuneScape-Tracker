@@ -28,5 +28,5 @@ instance. Notes that matter for a public deployment:
   README "Authentication" section.
 - Run behind HTTPS and set `TRUST_PROXY` so rate limiting keys on the real
   client IP.
-- Never set `LAN_MODE` on an internet-exposed host - it hands the wildcard
+- Never set `LAN_MODE` on an internet-exposed host - it hands the LAN
   token to any caller of `GET /api/auth/status`.

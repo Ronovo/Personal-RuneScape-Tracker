@@ -1,6 +1,7 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHiscoresCsv, combatLevel, fetchHiscores } from './hiscores.js';
+import type { UpstreamFetch } from './http.js';
 
 function skill(name: string, level: number) {
   return { name, level, rank: null, xp: 0 };
@@ -114,17 +115,13 @@ test('parseHiscoresCsv reports the name it was given, and fetchHiscores gives it
 // been ranked, which is a normal outcome the Character page shows as "not
 // found" - anything else is an outage, and must not be reported as either a
 // missing player or an empty profile.
-const realFetch = globalThis.fetch;
-after(() => { globalThis.fetch = realFetch; });
-
-function stubFetch(response: () => Response): void {
-  globalThis.fetch = (async () => response()) as typeof fetch;
+function upstream(response: () => Response): UpstreamFetch {
+  return async () => response();
 }
 
 test('fetchHiscores maps an unranked name to 404, and an outage to 502', async () => {
-  stubFetch(() => new Response('', { status: 404 }));
   await assert.rejects(
-    () => fetchHiscores('never-ranked'),
+    () => fetchHiscores(upstream(() => new Response('', { status: 404 })), 'never-ranked'),
     (err: unknown) => {
       assert.equal((err as { statusCode?: number }).statusCode, 404);
       assert.match((err as Error).message, /Player not found/);
@@ -132,9 +129,8 @@ test('fetchHiscores maps an unranked name to 404, and an outage to 502', async (
     },
   );
 
-  stubFetch(() => new Response('upstream is down', { status: 503 }));
   await assert.rejects(
-    () => fetchHiscores('during-an-outage'),
+    () => fetchHiscores(upstream(() => new Response('upstream is down', { status: 503 })), 'during-an-outage'),
     (err: unknown) => {
       assert.equal((err as { statusCode?: number }).statusCode, 502);
       assert.match((err as Error).message, /Hiscores lookup failed/);
@@ -146,20 +142,19 @@ test('fetchHiscores maps an unranked name to 404, and an outage to 502', async (
 test('fetchHiscores caches per player, and normalises the name it caches under', async () => {
   let calls = 0;
   const csv = [...SKILL_LINES, '1,1'].join('\n');
-  stubFetch(() => { calls++; return new Response(csv, { status: 200 }); });
+  const jagex = upstream(() => { calls++; return new Response(csv, { status: 200 }); });
 
-  const first = await fetchHiscores('Cached Player');
+  const first = await fetchHiscores(jagex, 'Cached Player');
   assert.equal(calls, 1);
 
   // Different casing, same player: served from the cache, and reported under
   // the storage key rather than whichever casing arrived first.
-  const second = await fetchHiscores('CACHED PLAYER');
+  const second = await fetchHiscores(jagex, 'CACHED PLAYER');
   assert.equal(calls, 1, 'no second upstream call');
   assert.equal(second.username, 'cached player');
   assert.equal(first.username, second.username);
 });
 
 test('fetchHiscores rejects a name that is not a valid display name', async () => {
-  stubFetch(() => new Response('', { status: 200 }));
-  await assert.rejects(() => fetchHiscores('../etc/passwd'), /Invalid username/);
+  await assert.rejects(() => fetchHiscores(upstream(() => new Response('', { status: 200 })), '../etc/passwd'), /Invalid username/);
 });

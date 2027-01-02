@@ -19,6 +19,7 @@
     "scrape:quests": "node scripts/scrape-quest-metadata.mjs",
     "scrape:combatachievements": "node scripts/scrape-combat-achievement-metadata.mjs",
     "import:leagues": "node scripts/import-leagues-task-metadata.mjs",
+    "import:account-rules": "python scripts/import-account-rules.py",
     "restart": "npm run stop && npm run start"
   },
   "dependencies": {

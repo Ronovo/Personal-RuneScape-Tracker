@@ -6,9 +6,50 @@
 // the wiki metadata the plugin can't send (see questmeta.ts).
 
 import { lookupQuestMeta } from './questmeta.js';
-import { requireSyncedSection } from './syncedSection.js';
-import type { QuestProgress } from './sync.js';
-import type { QuestProgressData, QuestSummary, QuestWithMeta } from '../shared/api.js';
+import { httpError } from './errors.js';
+import { isNonEmptyString } from './syncedSection.js';
+import type { Section } from './syncedSection.js';
+import { QUEST_STATES } from '../shared/api.js';
+import type { QuestProgressData, QuestState, QuestSummary, QuestWithMeta } from '../shared/api.js';
+
+export interface QuestProgress {
+  id: number;
+  name: string;
+  state: QuestState;
+}
+
+// RuneLite's Quest enum has carried placeholder entries in the past; they'd
+// only ever render as noise on the quests tab.
+function isRealQuest(quest: QuestProgress): boolean {
+  return quest.id >= 0 && !quest.name.startsWith('Fake');
+}
+
+function parseQuests(value: unknown): QuestProgress[] {
+  if (!Array.isArray(value)) {
+    throw httpError('Invalid quests', 400);
+  }
+
+  return value
+    .map((entry): QuestProgress => {
+      if (!entry || typeof entry !== 'object') {
+        throw httpError('Invalid quests entry', 400);
+      }
+
+      const quest = entry as Record<string, unknown>;
+      if (typeof quest.id !== 'number' || !Number.isFinite(quest.id)) {
+        throw httpError('Invalid quest id', 400);
+      }
+      if (!isNonEmptyString(quest.name)) {
+        throw httpError('Invalid quest name', 400);
+      }
+      if (!QUEST_STATES.includes(quest.state as QuestState)) {
+        throw httpError('Invalid quest state', 400);
+      }
+
+      return { id: quest.id, name: quest.name.trim(), state: quest.state as QuestState };
+    })
+    .filter(isRealQuest);
+}
 
 
 // A quest the wiki hasn't been scraped for yet is almost certainly a new
@@ -39,18 +80,15 @@ export function summarize(quests: QuestWithMeta[]): QuestSummary {
   return summary;
 }
 
-export async function fetchQuestProgress(username: string): Promise<QuestProgressData> {
-  const { stored, section: questsRaw } = await requireSyncedSection(
-    username, 'quests', 'No synced quest data for this player.');
-
-  const quests = [...questsRaw]
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(withMeta);
-
-  return {
-    username: stored.username,
-    syncedAt: stored.syncedAt,
-    summary: summarize(quests),
-    quests,
-  };
-}
+export const questsSection: Section<Array<QuestProgress>, QuestProgressData> = {
+  parse: parseQuests,
+  notSynced: 'No synced quest data for this player.',
+  syncPath: '/api/sync/quests',
+  readPath: '/api/quests/:username',
+  view(questsRaw, { username, syncedAt }) {
+    const quests = [...questsRaw]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(withMeta);
+    return { username, syncedAt, summary: summarize(quests), quests };
+  },
+};

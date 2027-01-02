@@ -3,17 +3,59 @@
 
 import { lookupCombatAchievementMeta } from './combatachievementmeta.js';
 import { titleCaseSlug } from './text.js';
-import { requireSyncedSection } from './syncedSection.js';
+import { httpError } from './errors.js';
+import { isNonEmptyString } from './syncedSection.js';
+import type { Section } from './syncedSection.js';
 import { loadJsonAsset } from './jsonStore.js';
-
-// The words a combat achievement slug can end in before its index; shared with the metadata scraper.
-const TYPE_TOKENS = new Set(loadJsonAsset<string[]>(import.meta.url, 'combat-achievement-types.json'));
-import type { CombatAchievementTask } from './sync.js';
 import type {
   CombatAchievementData, CombatAchievementGroup, CombatAchievementSummary,
   CombatAchievementTaskView
 } from '../shared/api.js';
 
+// The words a combat achievement slug can end in before its index; shared with the metadata scraper.
+const TYPE_TOKENS = new Set(loadJsonAsset<string[]>(import.meta.url, 'combat-achievement-types.json'));
+
+export interface CombatAchievementTask {
+  task: string;
+  complete: boolean;
+}
+
+export interface CombatAchievementSnapshot {
+  points: number;
+  tasks: CombatAchievementTask[];
+}
+
+function parseCombatAchievements(value: unknown): CombatAchievementSnapshot {
+  if (!value || typeof value !== 'object') {
+    throw httpError('Invalid combatAchievements', 400);
+  }
+
+  const snapshot = value as Record<string, unknown>;
+  if (typeof snapshot.points !== 'number' || !Number.isFinite(snapshot.points)) {
+    throw httpError('Invalid combatAchievements points', 400);
+  }
+  if (!Array.isArray(snapshot.tasks)) {
+    throw httpError('Invalid combatAchievements tasks', 400);
+  }
+
+  const tasks = snapshot.tasks.map((entry): CombatAchievementTask => {
+    if (!entry || typeof entry !== 'object') {
+      throw httpError('Invalid combatAchievements task entry', 400);
+    }
+
+    const task = entry as Record<string, unknown>;
+    if (!isNonEmptyString(task.task)) {
+      throw httpError('Invalid combatAchievements task id', 400);
+    }
+    if (typeof task.complete !== 'boolean') {
+      throw httpError('Invalid combatAchievements task complete flag', 400);
+    }
+
+    return { task: task.task.trim(), complete: task.complete };
+  });
+
+  return { points: snapshot.points, tasks };
+}
 
 function taskGroupKey(task: string): string {
   const idx = task.indexOf('_');
@@ -87,20 +129,16 @@ function buildGroups(tasks: CombatAchievementTaskView[]): CombatAchievementGroup
   return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function fetchCombatAchievements(username: string): Promise<CombatAchievementData> {
-  const { stored, section: snapshot } = await requireSyncedSection(
-    username, 'combatAchievements', 'No synced combat achievement data for this player.', (ca) => ca.tasks.length === 0);
-
-  const tasks = [...snapshot.tasks]
-    .map(withTaskView)
-    /* c8 ignore next - no two tasks share a boss and a name, so the slug never decides the order */
-    .sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name) || a.task.localeCompare(b.task));
-
-  return {
-    username: stored.username,
-    syncedAt: stored.syncedAt,
-    summary: summarizeCombatAchievements(tasks, snapshot.points),
-    groups: buildGroups(tasks),
-    tasks,
-  };
-}
+export const combatAchievementsSection: Section<CombatAchievementSnapshot, CombatAchievementData> = {
+  parse: parseCombatAchievements,
+  notSynced: 'No synced combat achievement data for this player.',
+  syncPath: '/api/sync/combatachievements',
+  readPath: '/api/combatachievements/:username',
+  view(snapshot, { username, syncedAt }) {
+    const tasks = [...snapshot.tasks]
+      .map(withTaskView)
+      /* c8 ignore next - no two tasks share a boss and a name, so the slug never decides the order */
+      .sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name) || a.task.localeCompare(b.task));
+    return { username, syncedAt, summary: summarizeCombatAchievements(tasks, snapshot.points), groups: buildGroups(tasks), tasks };
+  },
+};

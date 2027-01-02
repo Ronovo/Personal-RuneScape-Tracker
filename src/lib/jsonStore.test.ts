@@ -1,59 +1,99 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { loadJsonAsset, readJsonOrDefault, storagePathFor } from './jsonStore.js';
-import { atomicWriteFile } from './atomicWrite.js';
+import { jsonFields, loadJsonAsset, openStore } from './jsonStore.js';
+import { tempDir } from './testApp.test.js';
 
-const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-store-test-'));
-after(async () => { await fs.rm(tmp, { recursive: true, force: true }); });
+interface Counter {
+  n: number;
+}
 
-test('storagePathFor puts one .json file per key in the directory', () => {
-  assert.equal(storagePathFor('/data/sync', 'zezima'), path.join('/data/sync', 'zezima.json'));
+function parseCounter(raw: unknown): Counter {
+  const n = jsonFields(raw)?.n;
+  if (typeof n !== 'number') {
+    throw new Error('not a counter');
+  }
+  return { n };
+}
+
+const tmp = await tempDir();
+const store = openStore(tmp, parseCounter);
+
+test('a key that was never written reads as null', async () => {
+  assert.equal(await store.read('nope'), null);
 });
 
-// The distinction this function exists for: a file that was never written is a
-// normal empty state, but a file that exists and is unreadable is a fault the
-// caller must not mistake for one.
-test('readJsonOrDefault falls back for a missing file', async () => {
-  assert.deepEqual(await readJsonOrDefault(path.join(tmp, 'nope.json'), { a: 1 }), { a: 1 });
-  assert.equal(await readJsonOrDefault(path.join(tmp, 'nope.json'), null), null);
+test('a file that is not JSON, or not the stored shape, is an error rather than looking empty', async () => {
+  await fs.writeFile(path.join(tmp, 'corrupt.json'), '{not json', 'utf8');
+  await assert.rejects(() => store.read('corrupt'), SyntaxError);
+  await fs.writeFile(path.join(tmp, 'odd.json'), '{"n":"one"}', 'utf8');
+  await assert.rejects(() => store.read('odd'), /not a counter/);
 });
 
-test('readJsonOrDefault rethrows on a corrupt file rather than looking empty', async () => {
-  const corrupt = path.join(tmp, 'corrupt.json');
-  await fs.writeFile(corrupt, '{not json', 'utf8');
-  await assert.rejects(() => readJsonOrDefault(corrupt, { a: 1 }), SyntaxError);
+test('a value written is read back, in a folder made on the first write', async () => {
+  const nested = openStore(path.join(tmp, 'nested', 'deep'), parseCounter);
+  await nested.write('value', { n: 3 });
+  assert.deepEqual(await nested.read('value'), { n: 3 });
 });
 
-test('readJsonOrDefault round-trips what atomicWriteFile wrote', async () => {
-  const file = path.join(tmp, 'nested', 'deep', 'value.json');
-  await atomicWriteFile(file, JSON.stringify({ itemIds: [1, 2, 3] }));
-  assert.deepEqual(await readJsonOrDefault(file, null), { itemIds: [1, 2, 3] });
+test('parse is told the key the file was stored under', async () => {
+  const keys = openStore(tmp, (_raw, key) => key);
+  await store.write('named', { n: 1 });
+  assert.equal(await keys.read('named'), 'named');
 });
 
-// Temp-then-rename is only atomic against a reader. Concurrent writers to the
-// same target used to race: on Windows, renaming over a file another handle
-// holds fails with EPERM, which surfaced as a 500 on rapid watchlist toggles.
-test('concurrent writes to the same file all succeed, and none is left half-written', async () => {
-  const file = path.join(tmp, 'race.json');
-  await Promise.all(
-    Array.from({ length: 12 }, (_, i) => atomicWriteFile(file, JSON.stringify({ n: i }))),
-  );
-
-  const leftovers = (await fs.readdir(tmp)).filter((n) => n.includes('.tmp'));
-  assert.deepEqual(leftovers, [], 'no scratch files left behind');
-  // Whoever renamed last wins, but the file is always one complete document.
-  const written = await readJsonOrDefault<{ n: number } | null>(file, null);
-  assert.equal(typeof written?.n, 'number');
+test('writes to one key at the same moment land in order and leave no temp files', async () => {
+  const dir = path.join(tmp, 'race');
+  const racing = openStore(dir, parseCounter);
+  await Promise.all(Array.from({ length: 20 }, (_, n) => racing.write('race', { n })));
+  assert.deepEqual(await racing.read('race'), { n: 19 });
+  assert.deepEqual(await fs.readdir(dir), ['race.json']);
 });
 
-test('writes to different files still run concurrently', async () => {
-  const files = Array.from({ length: 5 }, (_, i) => path.join(tmp, `parallel-${i}.json`));
-  await Promise.all(files.map((f, i) => atomicWriteFile(f, JSON.stringify({ i }))));
-  for (const [i, f] of files.entries()) {
-    assert.deepEqual(await readJsonOrDefault(f, null), { i });
+test('writes to different keys all land', async () => {
+  await Promise.all(Array.from({ length: 5 }, (_, n) => store.write(`parallel-${n}`, { n })));
+  for (let n = 0; n < 5; n++) {
+    assert.deepEqual(await store.read(`parallel-${n}`), { n });
+  }
+});
+
+test('a write that cannot land leaves no temp file behind and reports the failure', async () => {
+  const dir = path.join(tmp, 'blocked');
+  await fs.mkdir(path.join(dir, 'occupied.json'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'occupied.json', 'keep.txt'), 'x');
+  await assert.rejects(() => openStore(dir, parseCounter).write('occupied', { n: 1 }));
+  assert.deepEqual((await fs.readdir(dir)).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('updates of one key take turns, so none works from a stale value', async () => {
+  await store.write('counted', { n: 0 });
+  await Promise.all(Array.from({ length: 10 }, () => store.update('counted', async (current) => {
+    await store.write('counted', { n: (current?.n ?? 0) + 1 });
+  })));
+  assert.deepEqual(await store.read('counted'), { n: 10 });
+});
+
+test('an update that fails does not hold up the next one, and hands back what change returns', async () => {
+  const failed = store.update('failing', async () => {
+    throw new Error('no');
+  });
+  const next = store.update('failing', async () => 'kept');
+  await assert.rejects(failed, /no/);
+  assert.equal(await next, 'kept');
+});
+
+test('a removed key reads as never written, and removing it again is not an error', async () => {
+  await store.write('gone', { n: 1 });
+  await store.remove('gone');
+  assert.equal(await store.read('gone'), null);
+  await store.remove('gone');
+});
+
+test('jsonFields gives the fields of an object and null for anything else', () => {
+  assert.deepEqual(jsonFields({ a: 1 }), { a: 1 });
+  for (const other of [null, undefined, 'text', 7, [1, 2]]) {
+    assert.equal(jsonFields(other), null);
   }
 });
 

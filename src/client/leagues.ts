@@ -7,8 +7,8 @@
 import {
   fmt, onEnterOrClick, escapeHtml, syncHelpHtml, latestRequest,
   fmtSyncedAt, wireFilterGroup, markNarrowedDimensions, el} from './format.js';
-import { prefillUsername, SESSION_CHANGE_EVENT } from './identity.js';
-import { loadSyncedTab } from './character/context.js';
+import { followPlayingAs } from './session.js';
+import { loadSyncedTab, syncedEmptyText } from './syncedTab.js';
 import './chrome.js';
 import type { LeaguesTasksData, CompletedTaskWithMeta } from '../shared/api.js';
 import { UNKNOWN_LABEL } from '../shared/api.js';
@@ -25,9 +25,9 @@ const taskRegionFiltersEl = el('taskRegionFilters');
 const taskDifficultyFiltersEl = el('taskDifficultyFilters');
 const taskActivityTypeFiltersEl = el('taskActivityTypeFilters');
 
-prefillUsername(usernameInput);
+followPlayingAs(usernameInput);
 
-const SYNC_HELP_HTML = syncHelpHtml(
+syncHelpEl.innerHTML = syncHelpHtml(
   '<strong>No synced leagues data found for this name.</strong> Tasks are completed in the Leagues Tasks RuneLite plugin and sent here by the Ronovo&apos;s Sync Tool plugin, so progress only appears after syncing at least once:',
   'Sync Tasks or Sync Everything',
   'Then click <strong>Update</strong> here to load the latest snapshot.');
@@ -51,11 +51,8 @@ const activeFilter: Record<TaskFilterDimension, string> = {
   region: TASK_FILTER_ALL, difficulty: TASK_FILTER_ALL, activityType: TASK_FILTER_ALL
 };
 
-// One filter row per dimension. Options here are whatever the server returned,
-// so each row is rebuilt on every load - hence setOptions rather than a fixed
-// list. Value and label are the same string ("Karamja", "Elite").
-function makeFilterGroup(el: HTMLElement, dimension: TaskFilterDimension) {
-  return wireFilterGroup<string>(el, [], (value) => {
+function makeFilterGroup(rowEl: HTMLElement, dimension: TaskFilterDimension) {
+  return wireFilterGroup<string>(rowEl, [], (value) => {
     activeFilter[dimension] = value;
     markActiveDimensions();
   }, renderTaskList);
@@ -67,7 +64,6 @@ const filterGroups: Record<TaskFilterDimension, ReturnType<typeof makeFilterGrou
   activityType: makeFilterGroup(taskActivityTypeFiltersEl, 'activityType')
 };
 
-// Rebuilding a row resets its selection to "All" and reruns the list.
 function setFilterOptions(dimension: TaskFilterDimension, values: string[]): void {
   const group = filterGroups[dimension];
   group.setOptions([TASK_FILTER_ALL, ...values].map((v) => ({ key: v, label: v })));
@@ -119,7 +115,8 @@ function renderTaskList(): void {
   const tasks = tasksData.filter((task) => matchesTaskFilters(task, activeFilter));
 
   if (!tasks.length) {
-    taskListEl.innerHTML = '<li class="status">No completed tasks match this filter.</li>';
+    const why = tasksData.length ? 'No completed tasks match this filter.' : syncedEmptyText('completed tasks');
+    taskListEl.innerHTML = `<li class="status">${why}</li>`;
     return;
   }
 
@@ -153,24 +150,17 @@ const startRefresh = latestRequest();
 async function refresh(): Promise<void> {
   const username = usernameInput.value.trim();
   if (!username) return;
-  const isCurrent = startRefresh();
 
-  statusEl.textContent = 'Loading...';
-  statusEl.classList.remove('error');
   await loadSyncedTab<LeaguesTasksData>({
     url: `/api/leagues/${encodeURIComponent(username)}`,
-    ctx: { statusEl, isCurrent },
+    statusEl,
+    isCurrent: startRefresh(),
     resultEl,
     syncHelpEl,
-    syncHelpHtml: SYNC_HELP_HTML,
+    loadingText: 'Loading...',
     errorText: 'Update failed',
-    render: (data) => {
-      statusEl.textContent = '';
-      renderTasks(data);
-    },
+    render: renderTasks,
   });
-  if (isCurrent() && !syncHelpEl.hidden) statusEl.textContent = '';
 }
 
 onEnterOrClick(usernameInput, refreshBtn, () => void refresh());
-window.addEventListener(SESSION_CHANGE_EVENT, () => prefillUsername(usernameInput));

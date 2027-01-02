@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { byId, click, loadPage, runScript, settle, type Page, type Reply, type Route } from './pageHarness.test.js';
+import { DEFAULTS } from './flipPresets.js';
 
 const GUEST = { 'GET /api/auth/status': { body: { mode: 'guest', accounts: false } } };
 const DESC = '↓ High to low';
@@ -139,6 +140,19 @@ async function setColumn(page: Page, key: string, on: boolean): Promise<void> {
 function calc(page: Page): Record<string, string | null> {
   return Object.fromEntries(['calcTax', 'calcProfit', 'calcRoi', 'calcCapital'].map((id) => [id, byId(page, id).textContent]));
 }
+
+test("the filter row in the page starts on the Flip Helper's default filters", () => {
+  const page = loadPage('flip.html', { routes: GUEST });
+  const starts = (id: string): string | null => byId<HTMLInputElement>(page, id).getAttribute('value');
+  for (const field of ['minVolume', 'minPrice', 'minMargin', 'minRoi'] as const) {
+    assert.equal(starts(field), String(DEFAULTS[field]), field);
+  }
+  for (const field of ['maxPrice', 'minMarginVsAvg', 'maxAgeMinutes'] as const) {
+    assert.deepEqual([starts(field), DEFAULTS[field]], [null, ''], field);
+  }
+  assert.equal(byId<HTMLSelectElement>(page, 'membersOnly').value, DEFAULTS.membersOnly);
+  assert.equal(byId<HTMLSelectElement>(page, 'pageSize').value, String(DEFAULTS.pageSize));
+});
 
 test('the page opens with the default scan, the factory columns and an empty calculator', async () => {
   const page = await open();
@@ -567,6 +581,15 @@ test('a link with several ids, an unknown id or none usable leaves the calculato
   assert.deepEqual(lastQuery(unusable), DEFAULT_QUERY);
 });
 
+test('a blank part in a link\'s ids is not an item', async () => {
+  const page = await open({ search: '?ids=2,' });
+  assert.deepEqual(lastQuery(page), { ...IDS_QUERY, ids: '2' });
+  assert.equal(byId(page, 'calcSelectedLabel').textContent, ' - Dragon bones');
+
+  const blank = await open({ search: '?ids=,' });
+  assert.deepEqual(lastQuery(blank), DEFAULT_QUERY);
+});
+
 test('Reset puts the default filters back, turns presets and F2P off, and keeps the bankroll', async () => {
   const page = await open();
   await pressAndSettle(page, '[data-preset="roi"]');
@@ -615,7 +638,7 @@ test('a failed scan says why', async () => {
   assert.ok(byId(refused, 'status').classList.contains('error'));
   const silent = await open({ routes: { 'GET /api/ge/flips': { status: 500, body: {} } } });
   assert.equal(byId(silent, 'status').textContent, 'Scan failed');
-  const empty = await open({ routes: { 'GET /api/ge/flips': { body: { page: 1, totalPages: 1 } } } });
+  const empty = await open({ routes: { 'GET /api/ge/flips': { body: result([]) } } });
   assert.equal(byId(empty, 'flipBody').textContent, 'No items match.');
 });
 

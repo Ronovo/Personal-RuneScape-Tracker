@@ -138,8 +138,7 @@ nav a.active, nav a:hover {
 }
 
 .session-bar input,
-.session-bar button,
-.session-token-saved {
+.session-bar button {
   font-size: var(--session-control-font);
   padding: var(--session-control-pad-y) var(--session-control-pad-x);
   min-height: var(--session-control-min-height);
@@ -183,67 +182,8 @@ nav a.active, nav a:hover {
   position: relative;
 }
 
-.session-token-controls {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-
-.session-token-field {
-  display: inline-flex;
-  align-items: stretch;
-  gap: 0.35rem;
-  max-width: 100%;
-}
-
-.session-token-field input {
-  min-width: 0;
-  width: 12rem;
-}
-
-.session-token-peek {
-  flex-shrink: 0;
-  min-width: 2.75rem;
-}
-
-.session-token-saved {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel-dark);
-  color: var(--muted);
-  white-space: nowrap;
-  user-select: none;
-  cursor: default;
-  opacity: 0.9;
-}
-
-.session-token-field[hidden],
-.session-token-saved[hidden],
-.session-token-peek[hidden],
 .session-bar button[hidden] {
   display: none;
-}
-
-.session-token-status {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 0.15rem);
-  z-index: 11;
-  line-height: 1.1;
-  font-size: 0.75rem;
-  color: var(--gold);
-  text-align: right;
-  white-space: nowrap;
-}
-
-.session-token-status:empty {
-  display: none;
-}
-
-.session-token-status.error {
-  color: var(--danger, #c44);
 }
 
 .auth-panel {
@@ -302,6 +242,12 @@ nav a.active, nav a:hover {
   color: var(--danger, #c44);
 }
 
+/* The header's message line under a signed-in account's controls. */
+.session-bar > .auth-message {
+  flex-basis: 100%;
+  text-align: right;
+}
+
 .session-account {
   display: inline-flex;
   align-items: center;
@@ -344,10 +290,6 @@ nav a.active, nav a:hover {
     justify-content: flex-end;
     column-gap: 0.4rem;
   }
-
-  .session-token-controls {
-    flex: 0 0 auto;
-  }
 }
 
 /* Wide desktop: title, 4-across nav, and session share one row. */
@@ -371,7 +313,8 @@ nav a.active, nav a:hover {
     min-width: 0;
   }
 
-  .session-bar:has(.auth-panel) {
+  .session-bar:has(.auth-panel),
+  .session-bar:has(> .auth-message:not([hidden])) {
     flex-wrap: wrap;
   }
 }
@@ -422,12 +365,9 @@ nav a.active, nav a:hover {
     min-width: 0;
   }
 
-  #authPanel {
+  #authPanel,
+  .session-bar > .auth-message {
     grid-area: auth;
-    width: 100%;
-  }
-
-  .auth-form {
     width: 100%;
   }
 
@@ -437,24 +377,6 @@ nav a.active, nav a:hover {
     width: auto;
     justify-self: end;
     align-items: flex-end;
-  }
-
-  .session-token-controls {
-    justify-content: flex-end;
-    margin-left: auto;
-  }
-
-  .session-token-field {
-    flex: none;
-  }
-
-  .session-token-field input {
-    flex: none;
-    width: 12rem;
-  }
-
-  .session-token-status {
-    text-align: right;
   }
 }
 
@@ -1858,47 +1780,16 @@ th[data-sort].sort-desc::after { content: ' \25BC'; }
     display: none;
   }
 
-  #authPanel {
+  #authPanel,
+  .session-bar > .auth-message {
     grid-area: auth;
     width: 100%;
-  }
-
-  .auth-form {
-    width: 100%;
-  }
-
-  .auth-form input[type="text"],
-  .auth-form input[type="password"],
-  .auth-form select {
-    flex: 1 1 10rem;
-    width: auto;
-    min-width: 8rem;
   }
 
   .session-token {
     grid-area: token;
     align-items: stretch;
     width: 100%;
-  }
-
-  .session-token-controls {
-    width: 100%;
-  }
-
-  .session-token-field {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .session-token-field input {
-    flex: 1 1 auto;
-    width: auto;
-    min-width: 0;
-  }
-
-  .session-token-peek,
-  .session-token-controls > button {
-    flex-shrink: 0;
   }
 
   .session-identity input {
@@ -1910,10 +1801,6 @@ th[data-sort].sort-desc::after { content: ' \25BC'; }
   .session-identity button,
   .session-bar > button {
     flex-shrink: 0;
-  }
-
-  .session-token-status {
-    text-align: left;
   }
 
   main {

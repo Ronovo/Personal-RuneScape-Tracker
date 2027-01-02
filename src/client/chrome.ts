@@ -1,28 +1,15 @@
 // The page header every page shares: nav tabs, the landing page's cards, the
 // "Playing as" control and the account/auth panel. Imported for its side effect
 // by pages that need nothing else from it.
-//
-// The identity itself, and the watchlist and bankroll keyed by it, live in
-// identity.ts. This module reads that state and re-renders when it changes.
 
-import { errorMessage, escapeHtml, el } from './format.js';
-import { foldName } from '../shared/names.js';
+import { errorMessage, escapeHtml, el, latestRequest } from './format.js';
+import { BANKROLL_CHANGE_EVENT, syncBankrolls } from './identity.js';
 import {
-  SESSION_CHANGE_EVENT, clearUsername, emitSessionChange, getKnownUsers, getUsername, setUsername, syncBankrolls
-} from './identity.js';
+  SESSION_CHANGE_EVENT, emitSessionChange, knownPlayers, loadSession, playAs, releasePlayingAs, signOut, stopPlayingAs,
+} from './session.js';
 import {
-  accountChipHtml,
-  authLinksHtml,
-  copyText,
-  fetchMe,
-  getStoredToken,
-  loadAuthStatus,
-  mintPluginToken,
-  portfolioLogin,
-  setStoredToken,
-  wirePortfolioButton,
-  type AuthStatus,
-  type AuthUser,
+  AUTH_MESSAGE_HTML, COPY_TOKEN_BUTTON_HTML, COPY_TOKEN_LABEL, accountChipHtml, authLinksHtml, copyText,
+  mintPluginToken, portfolioLogin, wirePortfolioButton,
 } from './auth.js';
 
 /** Phone-width layouts: the GE grid and the Flip cards switch at this width. */
@@ -30,7 +17,6 @@ export const MOBILE_MQ = window.matchMedia('(max-width: 700px)');
 
 type NavLink = { href: string; label: string; blurb: string; alsoActive?: string[] };
 
-// Single source of truth for header tabs - add new pages here and in public/*.html.
 // `blurb` is one line describing the tab; the landing page cards are built from
 // it, so a new tab shows up there without touching index.html.
 const NAV_LINKS: NavLink[] = [
@@ -57,18 +43,13 @@ const NAV_LINKS: NavLink[] = [
   },
 ];
 
-let authStatus: AuthStatus | null = null;
-let authUser: AuthUser | null = null;
 let authNotice: { text: string; isError: boolean } | null = null;
 
 function currentPage(): string {
   const path = location.pathname;
-  const i = path.lastIndexOf('/');
-  /* c8 ignore next - a page's path always starts with / */
-  return i >= 0 ? path.slice(i + 1) : path;
+  return path.slice(path.lastIndexOf('/') + 1);
 }
 
-// Fills the empty <nav> in each page header from NAV_LINKS.
 function mountNav(): void {
   const nav = document.querySelector('header nav');
   if (!nav) return;
@@ -102,23 +83,16 @@ function showAuthMessage(text: string, isError = false): void {
   box.classList.toggle('error', isError);
 }
 
-// LAN posture: the browser already holds the wildcard token (auto-stored from
+// LAN posture: the browser already holds the LAN token (auto-stored from
 // /api/auth/status). This chip just copies it into RuneLite via the shared
 // #authCopyTokenBtn handler wired in wireAccountButtons().
 function mountLanTokenChip(host: HTMLElement): void {
   const wrap = document.createElement('span');
   wrap.className = 'session-token';
-  wrap.innerHTML = '<button id="authCopyTokenBtn" type="button">Copy plugin token</button>';
+  wrap.innerHTML = COPY_TOKEN_BUTTON_HTML;
   host.appendChild(wrap);
 }
 
-function isPlayingAsClaimed(username: string | null): boolean {
-  if (!username || !authUser) return false;
-  const key = foldName(username);
-  return authUser.rsns.some((rsn) => rsn === key);
-}
-
-const COPY_BTN_LABEL = 'Copy plugin token';
 let copyLabelTimer: number | undefined;
 
 function clearCopyTimer(): void {
@@ -136,7 +110,7 @@ function flashCopyButton(btn: HTMLButtonElement, text: string, isError: boolean,
   copyLabelTimer = window.setTimeout(() => {
     copyLabelTimer = undefined;
     if (el<HTMLElement | null>('authCopyTokenBtn') !== btn) return;
-    btn.textContent = COPY_BTN_LABEL;
+    btn.textContent = COPY_TOKEN_LABEL;
     btn.disabled = false;
     btn.classList.remove('error');
   }, revertMs);
@@ -147,7 +121,6 @@ function wireAccountButtons(): void {
 
   const copyBtn = el<HTMLButtonElement | null>('authCopyTokenBtn');
   copyBtn?.addEventListener('click', () => void (async () => {
-    if (copyBtn.disabled) return;
     copyBtn.disabled = true;
     try {
       const token = await mintPluginToken();
@@ -158,14 +131,40 @@ function wireAccountButtons(): void {
     }
   })());
 
-  el<HTMLElement | null>('authSignOutBtn')?.addEventListener('click', () => {
-    setStoredToken('');
-    authUser = null;
-    emitSessionChange();
+  el<HTMLElement | null>('authSignOutBtn')?.addEventListener('click', signOut);
+}
+
+// Release: the first click says what will be deleted and the second does it.
+// A re-drawn header starts over, so switching player never carries the
+// question across to another name.
+function wireRelease(rsn: string): void {
+  const releaseBtn = el<HTMLButtonElement | null>('authReleaseBtn');
+  if (!releaseBtn) return;
+  let asked = false;
+  releaseBtn.addEventListener('click', () => {
+    if (!asked) {
+      asked = true;
+      releaseBtn.textContent = 'Confirm release';
+      showAuthMessage(`Release ${rsn}? Its synced data and watchlist are deleted from this server, and whoever syncs as ${rsn} next claims it. Click again to confirm.`);
+      return;
+    }
+    releaseBtn.disabled = true;
+    void releasePlayingAs(rsn).then(
+      () => {
+        authNotice = { text: `Released ${rsn}.`, isError: false };
+        emitSessionChange();
+      },
+      (err: unknown) => {
+        asked = false;
+        releaseBtn.disabled = false;
+        releaseBtn.textContent = 'Release';
+        showAuthMessage(errorMessage(err, 'Could not release that name'), true);
+      },
+    );
   });
 }
 
-function wireAuthLinks(): void {
+function wireAuthLinks(portfolioUrl: string | undefined): void {
   el<HTMLElement | null>('authLoginBtn')?.addEventListener('click', () => {
     location.href = 'login.html';
   });
@@ -173,7 +172,9 @@ function wireAuthLinks(): void {
     location.href = 'register.html';
   });
   const portfolioBtn = el<HTMLElement | null>('authPortfolioBtn');
-  if (portfolioBtn) wirePortfolioButton(portfolioBtn, authStatus?.portfolioUrl);
+  if (portfolioBtn && portfolioUrl) {
+    wirePortfolioButton(portfolioBtn, portfolioUrl);
+  }
 }
 
 // The portfolio login callback lands on /?portfolio=<code>. The code comes out of the
@@ -186,68 +187,67 @@ async function consumePortfolioLogin(): Promise<void> {
   const query = params.toString();
   history.replaceState(null, '', `${location.pathname}${query ? `?${query}` : ''}${location.hash}`);
   try {
-    authUser = await portfolioLogin(code);
+    await portfolioLogin(code);
   } catch (err) {
     authNotice = { text: errorMessage(err, 'Portfolio login failed'), isError: true };
   }
 }
 
-function playingAsHtml(username: string | null): string {
-  if (username) {
+function playingAsHtml(rsn: string | null): string {
+  if (rsn) {
     return `
-      <span class="session-identity-name"><span class="session-identity-label">Playing as </span><strong>${escapeHtml(username)}</strong></span>
+      <span class="session-identity-name"><span class="session-identity-label">Playing as </span><strong>${escapeHtml(rsn)}</strong></span>
       <button id="sessionSwitchBtn" type="button">Switch</button>`;
   }
-  const known = getKnownUsers();
+  const known = knownPlayers();
   return `
       <input id="sessionUsernameInput" type="text" placeholder="Your OSRS name" autocomplete="off" list="sessionKnownUsers" />
       <datalist id="sessionKnownUsers">${known.map((n) => `<option value="${escapeHtml(n)}"></option>`).join('')}</datalist>
       <button id="sessionSetBtn" type="button">Play as</button>`;
 }
 
-function wirePlayingAs(username: string | null): void {
-  if (username) {
-    el<HTMLElement | null>('sessionSwitchBtn')?.addEventListener('click', () => {
-      clearUsername();
-    });
+function wirePlayingAs(rsn: string | null): void {
+  if (rsn) {
+    el<HTMLElement | null>('sessionSwitchBtn')?.addEventListener('click', stopPlayingAs);
     return;
   }
 
-  const input = el<HTMLInputElement | null>('sessionUsernameInput');
-  /* c8 ignore next - the name box is drawn just before this runs */
-  const submit = () => setUsername(input?.value ?? '');
-  el<HTMLElement | null>('sessionSetBtn')?.addEventListener('click', submit);
-  input?.addEventListener('keydown', (e) => {
+  const input = el<HTMLInputElement>('sessionUsernameInput');
+  const submit = () => playAs(input.value);
+  el('sessionSetBtn').addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') submit();
   });
 }
+
+// A header drawn for an older session must not land on top of a newer one.
+const startSessionBar = latestRequest();
 
 async function mountSessionBar(): Promise<void> {
   const box = el<HTMLElement | null>('sessionBar');
   if (!box) return;
 
-  authStatus ??= await loadAuthStatus();
-  // LAN host: adopt the wildcard token it minted, unless a token is already set.
-  if (authStatus.lanToken && !getStoredToken()) setStoredToken(authStatus.lanToken);
-
-  if (authStatus.accounts && getStoredToken()) {
-    authUser = await fetchMe();
-  } else if (!getStoredToken()) {
-    authUser = null;
+  const isCurrent = startSessionBar();
+  const { posture, account, playingAs, claimed } = await loadSession();
+  if (!isCurrent()) {
+    return;
   }
-
-  const jwtMode = authStatus.accounts;
-  const username = getUsername();
+  const portfolioUrl = posture.mode === 'public' ? posture.portfolioUrl : undefined;
+  const jwtMode = posture.mode === 'public';
   // Public hosts hide Playing as until Sign in succeeds; LAN/guest always show it.
-  const showPlayingAs = !jwtMode || Boolean(authUser);
+  const showPlayingAs = !jwtMode || Boolean(account);
   const identityParts: string[] = [];
   let authPanel = '';
 
-  if (showPlayingAs) identityParts.push(playingAsHtml(username));
+  if (showPlayingAs) identityParts.push(playingAsHtml(playingAs));
 
   if (jwtMode) {
-    if (authUser) identityParts.push(accountChipHtml(authUser, isPlayingAsClaimed(username)));
-    else authPanel = authLinksHtml(authStatus.portfolio);
+    if (account) {
+      identityParts.push(accountChipHtml(account, claimed));
+      authPanel = AUTH_MESSAGE_HTML;
+    } else {
+      authPanel = authLinksHtml(Boolean(portfolioUrl));
+    }
   }
 
   box.innerHTML = [
@@ -255,11 +255,12 @@ async function mountSessionBar(): Promise<void> {
     authPanel,
   ].filter(Boolean).join('');
 
-  if (showPlayingAs) wirePlayingAs(username);
+  if (showPlayingAs) wirePlayingAs(playingAs);
 
-  if (authStatus.mode === 'lan') mountLanTokenChip(box);
-  wireAuthLinks();
+  if (posture.mode === 'lan') mountLanTokenChip(box);
+  wireAuthLinks(portfolioUrl);
   wireAccountButtons();
+  if (playingAs) wireRelease(playingAs);
   if (authNotice) {
     showAuthMessage(authNotice.text, authNotice.isError);
     authNotice = null;
@@ -272,7 +273,9 @@ async function mountChrome(): Promise<void> {
   await consumePortfolioLogin();
   const bankrollsChanged = await syncBankrolls();
   await mountSessionBar();
-  if (bankrollsChanged) emitSessionChange();
+  if (bankrollsChanged) {
+    window.dispatchEvent(new Event(BANKROLL_CHANGE_EVENT));
+  }
 }
 
 document.addEventListener('DOMContentLoaded', () => {

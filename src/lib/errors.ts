@@ -13,11 +13,3 @@ export function httpError(message: string, statusCode: number): HttpError {
 export function isHttpError(err: unknown): err is HttpError {
   return err instanceof Error && typeof (err as { statusCode?: unknown }).statusCode === 'number';
 }
-
-export function errorStatus(err: unknown): number {
-  return isHttpError(err) ? err.statusCode : 500;
-}
-
-export function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : 'Unknown error';
-}

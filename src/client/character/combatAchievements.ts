@@ -1,6 +1,7 @@
 import { fmt, escapeHtml, syncHelpHtml, wireFilterGroup, el } from '../format.js';
 import type { CombatAchievementData, CombatAchievementTaskView, CombatAchievementGroup } from '../../shared/api.js';
-import { loadSyncedTab, pillClass } from './context.js';
+import { loadSyncedTab, syncedEmptyText } from '../syncedTab.js';
+import { pillClass } from './context.js';
 import type { CharacterTabContext } from './context.js';
 
 const CA_SYNC_HELP_HTML = syncHelpHtml(
@@ -69,7 +70,8 @@ function renderCaTaskList(): void {
   );
 
   if (!tasks.length) {
-    caTaskListEl.innerHTML = '<li class="status">No tasks match this filter.</li>';
+    const why = caTasksData.length ? 'No tasks match this filter.' : syncedEmptyText('combat achievements');
+    caTaskListEl.innerHTML = `<li class="status">${why}</li>`;
     return;
   }
 
@@ -125,6 +127,7 @@ function renderCombatAchievements(data: CombatAchievementData): void {
 
 export function initCombatAchievementsTab(refs: CombatAchievementsTabRefs): void {
   syncHelpEl = refs.syncHelpEl;
+  syncHelpEl.innerHTML = CA_SYNC_HELP_HTML;
   resultEl = refs.resultEl;
   caGroupToggleEl = refs.groupToggleEl;
   caGroupPanelEl = refs.groupPanelEl;
@@ -146,10 +149,9 @@ export function initCombatAchievementsTab(refs: CombatAchievementsTabRefs): void
 export function loadCombatAchievements(username: string, ctx: CharacterTabContext): Promise<void> {
   return loadSyncedTab<CombatAchievementData>({
     url: `/api/combatachievements/${encodeURIComponent(username)}`,
-    ctx,
+    ...ctx,
     resultEl,
     syncHelpEl,
-    syncHelpHtml: CA_SYNC_HELP_HTML,
     errorText: 'Failed to load combat achievements',
     render: renderCombatAchievements,
   });

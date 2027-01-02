@@ -1,15 +1,20 @@
 // Flip Helper: ranked GE scanner, presets, watchlist, and a client-side calculator.
 
 import {
-  fmtGp, fmtPct, escapeHtml, geTax, fetchJson, errorMessage, safeJsonParse, el,
+  fmtGp, fmtPct, escapeHtml, geTax, safeJsonParse, el,
   storageGet, storageRemove, storageSet, latestRequest
 } from './format.js';
 import { createFilterRow, flipSortDir, sortDirLabel } from './filterRow.js';
-import { getWatchlist, loadWatchlist, toggleWatchlist, getBankroll, setBankroll, SESSION_CHANGE_EVENT } from './identity.js';
+import { loadPageData } from './pageLoad.js';
+import {
+  BANKROLL_CHANGE_EVENT, getWatchlist, loadWatchlist, toggleWatchlist, getBankroll, setBankroll,
+} from './identity.js';
+import { SESSION_CHANGE_EVENT } from './session.js';
 import { MOBILE_MQ } from './chrome.js';
+import { flipsQueryString, readFlipsQuery, readIds } from '../shared/flipsQuery.js';
+import { sortDir } from '../shared/queryValues.js';
 import { FLIP_SORTS } from '../shared/types.js';
 import type { FlipItem, FlipsResult, FlipSort, SortDir, MembersFilter } from '../shared/types.js';
-import type { ApiErrorBody } from '../shared/api.js';
 import { mountF2pToggle } from './f2pToggle.js';
 import { DEFAULTS, PRESETS, PRESET_NOTES, presetFilters } from './flipPresets.js';
 import type { PresetName, FilterValues } from './flipPresets.js';
@@ -40,17 +45,15 @@ const filterRow = createFilterRow<Record<string, string>>(FILTERS_KEY, [
   { id: 'membersOnly' },
   { id: 'pageSize' },
 ], {
-  /* c8 ignore start - DEFAULTS sets every one of these fields */
-  minVolume: String(DEFAULTS.minVolume ?? ''),
-  minPrice: String(DEFAULTS.minPrice ?? ''),
+  minVolume: String(DEFAULTS.minVolume),
+  minPrice: String(DEFAULTS.minPrice),
   maxPrice: '',
-  minMargin: String(DEFAULTS.minMargin ?? ''),
-  minRoi: String(DEFAULTS.minRoi ?? ''),
+  minMargin: String(DEFAULTS.minMargin),
+  minRoi: String(DEFAULTS.minRoi),
   minMarginVsAvg: '',
   maxAgeMinutes: '',
-  membersOnly: DEFAULTS.membersOnly ?? 'all',
-  pageSize: String(DEFAULTS.pageSize ?? 50),
-  /* c8 ignore stop */
+  membersOnly: DEFAULTS.membersOnly,
+  pageSize: String(DEFAULTS.pageSize),
 });
 
 // Toggleable table columns (Item and the action buttons are always shown;
@@ -100,10 +103,8 @@ const state: {
   page: number;
   totalPages: number;
 } = {
-  /* c8 ignore start - DEFAULTS sets both */
-  sort: DEFAULTS.sort ?? 'profitPerLimit',
-  sortDir: DEFAULTS.sortDir ?? 'desc',
-  /* c8 ignore stop */
+  sort: DEFAULTS.sort,
+  sortDir: DEFAULTS.sortDir,
   preset: null,
   idsFromUrl: null,
   page: 1,
@@ -159,9 +160,6 @@ function renderColumns(): void {
   if (lastItems) renderRows(lastItems, bankrollOnForColumns);
 }
 
-// The drawer as a plain object. Both the query builder and the calculator's
-// "return to this result view" snapshot want it, so it stays a function rather
-// than folding into buildQuery().
 function readFiltersFromForm(): FilterValues {
   return {
     ...filterRow.read(),
@@ -224,7 +222,7 @@ function restoreFilters(): void {
   if (saved.sort && !FLIP_SORTS.includes(saved.sort)) {
     saved.sort = DEFAULTS.sort;
   }
-  if (saved.sortDir !== 'asc' && saved.sortDir !== 'desc') delete saved.sortDir;
+  saved.sortDir = sortDir(saved.sortDir, defaultSortDir(saved.sort || state.sort));
   applyFiltersToForm(saved, getBankroll());
 }
 
@@ -267,43 +265,24 @@ function applyPreset(name: PresetName): void {
 }
 
 // Watchlist / ?ids= go through the ids= bypass so pinned rows aren't filtered out.
-function buildQuery(): URLSearchParams | null {
-  const f = readFiltersFromForm();
-  const params = new URLSearchParams();
-  const bankroll = Number(el<HTMLInputElement>('bankroll').value);
-  if (bankroll > 0) params.set('bankroll', String(bankroll));
-  params.set('sort', state.sort);
-  params.set('sortDir', state.sortDir);
-  /* c8 ignore next - the page size select always holds a value */
-  params.set('pageSize', String(f.pageSize || 50));
-  params.set('page', String(state.page));
-
-  const urlIds = state.idsFromUrl;
-  const watch = state.preset === 'watchlist';
-  if (urlIds?.length) {
-    params.set('ids', urlIds.join(','));
-    return params;
-  }
-  if (watch) {
-    const ids = getWatchlist();
-    if (!ids.length) return null;
-    params.set('ids', ids.join(','));
-    return params;
-  }
-
-  params.set('minVolume', String(f.minVolume || 0));
-  params.set('minPrice', String(f.minPrice || 0));
-  if (f.maxPrice !== '') params.set('maxPrice', String(f.maxPrice));
-  params.set('minMargin', String(f.minMargin || 0));
-  params.set('minRoi', String(f.minRoi || 0));
-  if (f.minMarginVsAvg !== '') params.set('minMarginVsAvg', String(f.minMarginVsAvg));
-  if (f.maxAgeMinutes !== '') params.set('maxAgeMinutes', String(f.maxAgeMinutes));
-  /* c8 ignore next - the Members select always holds a value */
-  params.set('membersOnly', f.membersOnly || 'all');
-  if (state.preset === 'bankroll' && bankroll > 0) params.set('maxCapital', String(bankroll));
-  const search = el<HTMLInputElement>('flipSearch').value.trim();
-  if (search) params.set('name', search);
-  return params;
+function buildQuery(): string | null {
+  const watchlist = state.preset === 'watchlist' ? getWatchlist() : null;
+  const ids = state.idsFromUrl?.length ? state.idsFromUrl : watchlist;
+  if (ids !== null && ids.length === 0) return null;
+  const fromForm = readFlipsQuery({
+    ...filterRow.read(),
+    bankroll: el<HTMLInputElement>('bankroll').value,
+    name: el<HTMLInputElement>('flipSearch').value,
+  });
+  const canSpend = state.preset === 'bankroll' && fromForm.bankroll !== null && fromForm.bankroll > 0;
+  return flipsQueryString({
+    ...fromForm,
+    sort: state.sort,
+    sortDir: state.sortDir,
+    page: state.page,
+    ids: ids ?? [],
+    maxCapital: canSpend ? fromForm.bankroll : null,
+  });
 }
 
 function watchedSet(): Set<number> {
@@ -402,38 +381,34 @@ async function load(): Promise<boolean> {
   // be edited again while the request is in flight without changing its results.
   const requestedView: ResultViewSnapshot = {
     page: state.page,
-    filters: { ...readFiltersFromForm() },
+    filters: readFiltersFromForm(),
     bankroll: el<HTMLInputElement>('bankroll').value,
     search: el<HTMLInputElement>('flipSearch').value,
     preset: state.preset,
     idsFromUrl: state.idsFromUrl ? [...state.idsFromUrl] : null
   };
-  // No "Scanning..." label: the request is short enough that it only flickers.
-  statusEl.textContent = '';
-  statusEl.classList.remove('error');
-  try {
-    const { ok, data } = await fetchJson<FlipsResult & ApiErrorBody>(`/api/ge/flips?${params}`);
-    if (!isCurrent()) return false;
-    if (!ok) throw new Error(data.error || 'Scan failed');
-    const bankrollOn = Number(requestedView.bankroll) > 0;
-    const items = data.items || [];
-    renderRows(items, bankrollOn);
-    renderPagination(data.page, data.totalPages);
-    activeResultView = { ...requestedView, page: data.page };
+  return loadPageData<FlipsResult>({
+    url: `/api/ge/flips?${params}`,
+    statusEl,
+    isCurrent,
+    // No "Scanning..." label: the request is short enough that it only flickers.
+    loadingText: '',
+    errorText: 'Scan failed',
+    render: (data) => {
+      const bankrollOn = Number(requestedView.bankroll) > 0;
+      const { items } = data;
+      renderRows(items, bankrollOn);
+      renderPagination(data.page, data.totalPages);
+      activeResultView = { ...requestedView, page: data.page };
 
-    // A single-item GE Flip link behaves like clicking that row's calculator button.
-    if (pendingCalculatorItemId !== null) {
-      const item = items.find((candidate) => candidate.id === pendingCalculatorItemId);
-      pendingCalculatorItemId = null;
-      if (item) loadIntoCalculator(item.id, item.name, item.buy, item.sell, item.taxExempt);
-    }
-    return true;
-  } catch (err) {
-    if (!isCurrent()) return false;
-    statusEl.textContent = errorMessage(err, 'Scan failed');
-    statusEl.classList.add('error');
-    return false;
-  }
+      // A single-item GE Flip link behaves like clicking that row's calculator button.
+      if (pendingCalculatorItemId !== null) {
+        const item = items.find((candidate) => candidate.id === pendingCalculatorItemId);
+        pendingCalculatorItemId = null;
+        if (item) loadIntoCalculator(item.id, item.name, item.buy, item.sell, item.taxExempt);
+      }
+    },
+  });
 }
 
 // Pure client-side; uses geTax so the numbers agree with the table.
@@ -702,7 +677,7 @@ el('flipResults').addEventListener('click', (ev) => {
 const urlParams = new URLSearchParams(location.search);
 const urlIds = urlParams.get('ids');
 if (urlIds) {
-  const ids = urlIds.split(',').map(Number).filter(Number.isInteger);
+  const ids = readIds(urlIds);
   state.idsFromUrl = ids;
   pendingCalculatorItemId = ids.length === 1 ? ids[0]! : null;
 }
@@ -715,12 +690,14 @@ if (urlParams.get('from') === 'ge') {
   el('backToGe').hidden = false;
 }
 
-// Switching "Playing as" swaps the watchlist and bankroll buckets.
-window.addEventListener(SESSION_CHANGE_EVENT, () => {
+// Switching "Playing as" swaps the watchlist and bankroll buckets, and a merge with the account can change the bankroll.
+function reloadPlayerState(): void {
   el<HTMLInputElement>('bankroll').value = String(getBankroll() || '');
   state.page = 1;
   void loadWatchlist().then(load);
-});
+}
+window.addEventListener(SESSION_CHANGE_EVENT, reloadPlayerState);
+window.addEventListener(BANKROLL_CHANGE_EVENT, reloadPlayerState);
 
 restoreFilters();
 f2p.sync();

@@ -1,27 +1,18 @@
 /// <reference types="node" />
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPage, type Route } from './pageHarness.test.js';
+import { loadPage } from './pageHarness.test.js';
 
-// auth.ts keeps the server's status and the portfolio name for the life of the module, so each case gets its own copy.
+// auth.ts keeps the portfolio name for the life of the module, so each case gets its own copy.
 let copies = 0;
 async function freshAuth(): Promise<typeof import('./auth.js')> {
   return (await import(`./auth.js?copy=${++copies}`)) as typeof import('./auth.js');
 }
 
-test('a status the server cannot give reads as guest', async () => {
-  const failures: Route[] = [{ status: 500, body: {} }, { html: '<p>proxy</p>' }, () => { throw new Error('offline'); }];
-  for (const route of failures) {
-    loadPage('index.html', { routes: { 'GET /api/auth/status': route } });
-    const auth = await freshAuth();
-    assert.deepEqual(await auth.loadAuthStatus(), { mode: 'guest', accounts: false });
-  }
-});
-
-test('a sign-in answer without a token and user fails, and a refusal with no reason gets a general one', async () => {
+test('a sign-in answer without a token fails, and a refusal with no reason gets a general one', async () => {
   const page = loadPage('index.html', {
     routes: {
-      'POST /api/auth/login': { body: { token: 'half-an-answer' } },
+      'POST /api/auth/login': { body: { user: { id: 'u1', username: 'pilot', rsns: [] } } },
       'POST /api/auth/register': { status: 500, body: {} },
     },
   });
@@ -58,19 +49,6 @@ test('the portfolio name is unknown when the portfolio cannot be reached', async
   assert.equal(await auth.portfolioName('http://portfolio.test'), null);
 });
 
-test('a status answer with no content type reads as guest', async () => {
-  loadPage('index.html');
-  globalThis.fetch = async () => new Response(null, { status: 200 });
-  const auth = await freshAuth();
-  assert.deepEqual(await auth.loadAuthStatus(), { mode: 'guest', accounts: false });
-});
-
-test('nobody is signed in when the server refuses /api/auth/me', async () => {
-  loadPage('index.html', { routes: { 'GET /api/auth/me': { status: 401, body: { error: 'Sign in first' } } } });
-  const auth = await freshAuth();
-  assert.equal(await auth.fetchMe(), null);
-});
-
 test('the sign-in links offer the portfolio only when the server has it', async () => {
   const page = loadPage('index.html');
   const auth = await freshAuth();
@@ -88,17 +66,4 @@ test('the portfolio name is unknown when the portfolio refuses or names nobody',
     const auth = await freshAuth();
     assert.equal(await auth.portfolioName('http://portfolio.test'), null, JSON.stringify(route));
   }
-});
-
-test('the portfolio button still logs in when the portfolio address is not known', async () => {
-  const page = loadPage('index.html');
-  const auth = await freshAuth();
-  const btn = page.window.document.createElement('button');
-  btn.textContent = 'Log in with portfolio account';
-  auth.wirePortfolioButton(btn, undefined);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(btn.textContent, 'Log in with portfolio account');
-  assert.deepEqual(page.requests.map((r) => r.url), []);
-  btn.click();
-  assert.equal(page.navigations.length, 1);
 });

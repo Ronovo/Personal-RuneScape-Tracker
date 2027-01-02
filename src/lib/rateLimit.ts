@@ -1,13 +1,12 @@
 import type { Request, Response, NextFunction } from 'express';
+import type { RateLimitSettings } from './settings.js';
 
 // In-process limiter for /api/*. Fine for a single Node process (Docker
-// default). RATE_LIMIT_MAX=0 disables it for tests that fire many requests.
+// default). A max of 0 disables it for tests that fire many requests.
 
 type HitLog = Map<string, number[]>;
 
-interface RateLimitOptions {
-  windowMs: number;
-  max: number;
+interface RateLimitOptions extends RateLimitSettings {
   // Bucket key; defaults to the caller's IP. Null leaves the request out of
   // this limiter.
   keyFn?: (req: Request) => string | null;
@@ -60,24 +59,6 @@ export function rateLimit(options: RateLimitOptions): (req: Request, res: Respon
   };
 }
 
-// `??` alone would only catch an unset variable: `RATE_LIMIT_MAX=` (the shape
-// .env.example uses for every optional setting) is an empty string, and
-// Number('') is 0 - which this module reads as "never limit". A blanked line
-// has to mean "use the default", not "switch the limiter off".
-export function envLimit(name: string, fallback: number): number {
-  const raw = process.env[name]?.trim();
-  if (!raw) return fallback;
-  const value = Number(raw);
-  return Number.isFinite(value) ? value : fallback;
-}
-
-export function apiRateLimit(): (req: Request, res: Response, next: NextFunction) => void {
-  return rateLimit({
-    windowMs: envLimit('RATE_LIMIT_WINDOW_MS', 60_000),
-    max: envLimit('RATE_LIMIT_MAX', 120),
-  });
-}
-
 function submittedUsername(req: Request): string {
   const body = req.body as { username?: unknown } | undefined;
   return typeof body?.username === 'string' ? body.username.trim().toLowerCase() : '';
@@ -87,9 +68,9 @@ function submittedUsername(req: Request): string {
 // against two buckets: one per address, route and submitted username, and one
 // per route and username alone, so guesses at one account spread over many
 // addresses still hit the limit.
-export function authRateLimit(): (req: Request, res: Response, next: NextFunction) => void {
-  const windowMs = envLimit('AUTH_RATE_LIMIT_WINDOW_MS', 60_000);
-  const max = envLimit('AUTH_RATE_LIMIT_MAX', 10);
+export function authRateLimit(
+  { windowMs, max }: RateLimitSettings,
+): (req: Request, res: Response, next: NextFunction) => void {
   const perAddress = rateLimit({ windowMs, max, keyFn: (req) => `${clientIp(req)}|${req.path}|${submittedUsername(req)}` });
   const perAccount = rateLimit({
     windowMs,

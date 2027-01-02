@@ -7,8 +7,8 @@
 //  1. Pure-function tests hit the small formula helpers directly (geTax,
 //     spreadFromHighLow, rangeStats, describeConfidence, matchScore,
 //     dayVolumes, isTaxExempt) with hand-picked numbers.
-//  2. Integration tests stub global fetch with a small synthetic price feed
-//     and run the real getMovers/getItemDetail/searchItems/getFlipCandidates
+//  2. Integration tests build a market on a small in-memory price feed and
+//     run the real getMovers/getItemDetail/searchItems/getFlipCandidates
 //     pipelines end to end, checking both which rows come back and their
 //     computed numbers.
 //
@@ -17,11 +17,12 @@
 // `((sell - tax - buy) / buy) * 100`) rather than a hand-typed decimal, so a
 // transcription slip doesn't produce a false failure.
 
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { memoryPriceFeed } from './memoryPriceFeed.test.js';
 import {
   normalizeRange, isTaxExempt, geTax, spreadFromHighLow, dayVolumes,
-  rangeStats, matchScore, describeConfidence,
+  rangeStats, matchScore, describeConfidence, openMarket,
   getMovers, getItemDetail, searchItems, getFlipCandidates
 } from './prices.js';
 import type { TimeseriesPoint } from '../shared/types.js';
@@ -34,6 +35,9 @@ test('normalizeRange falls back to 1w for anything unrecognized', () => {
   assert.equal(normalizeRange('1d'), '1d');
   assert.equal(normalizeRange('1y'), '1y');
   assert.equal(normalizeRange('bogus'), '1w');
+  for (const inherited of ['constructor', 'toString', '__proto__']) {
+    assert.equal(normalizeRange(inherited), '1w', inherited);
+  }
   assert.equal(normalizeRange(undefined), '1w');
   assert.equal(normalizeRange(42), '1w');
 });
@@ -197,9 +201,9 @@ interface Fixture {
 const FRESH = 60; // 1 minute old
 const STALE = 3600; // 1 hour old - past the 30 minute staleness cutoff
 
-// One synthetic "market" shared by every integration test below, so a single
-// fetch stub can serve GE movers, item detail, search, and Flip Helper all
-// from the same consistent data.
+// One synthetic market shared by every integration test below, so a single
+// feed can serve GE movers, item detail, search, and Flip Helper all from the
+// same consistent data.
 const FIXTURES: Fixture[] = [
   // Rune scimitar: the primary subject for flip-math and item-detail checks.
   // A clear riser (24h-ago price well below current) with fresh, liquid trades.
@@ -363,12 +367,8 @@ function hourSnapshot(pick: (f: Fixture) => { avgHigh: number; avgLow: number })
   return out;
 }
 
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-}
-
 // Mirrors the nowHour/hourAgo/sixHoursAgo/dayAgoHour bucketing prices.ts
-// computes internally, just to route the stub - not itself under test.
+// computes internally, just to route the feed - not itself under test.
 function hourBucket(ts: number): 'hour1' | 'hour6' | 'hour24' | null {
   const nowHour = Math.floor(Date.now() / 1000 / 3600) * 3600;
   if (ts === nowHour - 3600) return 'hour1';
@@ -377,36 +377,16 @@ function hourBucket(ts: number): 'hour1' | 'hour6' | 'hour24' | null {
   return null;
 }
 
-const originalFetch = globalThis.fetch;
-
-globalThis.fetch = (async (url: string | URL) => {
-  const u = String(url);
-
-  if (u.endsWith('/mapping')) return jsonResponse(mapping());
-  if (u.endsWith('/latest')) return jsonResponse({ data: latest() });
-  if (u.endsWith('/24h')) return jsonResponse({ data: day() });
-
-  if (u.includes('/1h?timestamp=')) {
-    const ts = Number(new URL(u).searchParams.get('timestamp'));
-    const bucket = hourBucket(ts);
-    if (bucket === 'hour1') return jsonResponse({ data: hourSnapshot((f) => f.hour1) });
-    if (bucket === 'hour6') return jsonResponse({ data: hourSnapshot((f) => f.hour6) });
-    if (bucket === 'hour24') return jsonResponse({ data: hourSnapshot((f) => f.hour24) });
-    return jsonResponse({ data: {} });
-  }
-
-  if (u.includes('/timeseries')) {
-    const id = Number(new URL(u).searchParams.get('id'));
-    const history = id === 1 ? RUNE_SCIMITAR_HISTORY : [];
-    return jsonResponse({ data: history });
-  }
-
-  return new Response('not found', { status: 404 });
-}) as typeof fetch;
-
-after(() => {
-  globalThis.fetch = originalFetch;
-});
+const market = openMarket(memoryPriceFeed({
+  mapping: mapping(),
+  latest: latest(),
+  day: day(),
+  hour: (timestamp) => {
+    const bucket = hourBucket(timestamp);
+    return bucket === null ? {} : hourSnapshot((f) => f[bucket]);
+  },
+  timeseries: (id) => (id === 1 ? RUNE_SCIMITAR_HISTORY : []),
+}));
 
 // Every "both sides" fixture (a valid buy AND sell price) - what Flip Helper
 // requires. Computed here, not hand-counted, so pagination math below can't
@@ -414,7 +394,7 @@ after(() => {
 const BOTH_SIDED = FIXTURES.filter((f) => f.high != null && f.low != null);
 
 test('getMovers: pctChange sign buckets risers vs fallers, sorted by pctChange', async () => {
-  const result = await getMovers({ minVolume: 0, minPrice: 0, sort: 'pctChange', limit: 50 });
+  const result = await getMovers(market, { minVolume: 0, minPrice: 0, sort: 'pctChange', limit: 50 });
   // Rising/Dropping always carry both buckets; the type is optional only
   // because High Volume and Random omit the split they never show.
   const risers = result.risers ?? [];
@@ -436,23 +416,23 @@ test('getMovers: pctChange sign buckets risers vs fallers, sorted by pctChange',
 });
 
 test('getMovers: minVolume/minPrice/maxPrice/minMargin/minRoi/membersOnly narrow the set', async () => {
-  const byMinPrice = await getMovers({ minPrice: 1000, minVolume: 0 });
+  const byMinPrice = await getMovers(market, { minPrice: 1000, minVolume: 0 });
   const consideredIds = new Set([...(byMinPrice.risers ?? []), ...(byMinPrice.fallers ?? [])].map((i) => i.id));
   assert.ok(!consideredIds.has(4)); // Penny item (500gp) is under the floor
   assert.ok(!consideredIds.has(12)); // Bronze dagger (50gp) is under the floor
 
-  const membersOnly = await getMovers({ minVolume: 0, minPrice: 0, membersOnly: 'members' });
+  const membersOnly = await getMovers(market, { minVolume: 0, minPrice: 0, membersOnly: 'members' });
   const membersIds = new Set([...(membersOnly.risers ?? []), ...(membersOnly.fallers ?? [])].map((i) => i.id));
   assert.ok([...membersIds].every((id) => FIXTURES.find((f) => f.id === id)!.members));
 
-  const f2pOnly = await getMovers({ minVolume: 0, minPrice: 0, membersOnly: 'f2p' });
+  const f2pOnly = await getMovers(market, { minVolume: 0, minPrice: 0, membersOnly: 'f2p' });
   const f2pIds = new Set([...(f2pOnly.risers ?? []), ...(f2pOnly.fallers ?? [])].map((i) => i.id));
   assert.ok([...f2pIds].every((id) => !FIXTURES.find((f) => f.id === id)!.members));
 });
 
 test('getMovers: hideStale drops trades older than 30 minutes', async () => {
-  const withStale = await getMovers({ minVolume: 0, minPrice: 0, hideStale: false });
-  const withoutStale = await getMovers({ minVolume: 0, minPrice: 0, hideStale: true });
+  const withStale = await getMovers(market, { minVolume: 0, minPrice: 0, hideStale: false });
+  const withoutStale = await getMovers(market, { minVolume: 0, minPrice: 0, hideStale: true });
 
   const idsWith = new Set([...(withStale.risers ?? []), ...(withStale.fallers ?? [])].map((i) => i.id));
   const idsWithout = new Set([...(withoutStale.risers ?? []), ...(withoutStale.fallers ?? [])].map((i) => i.id));
@@ -461,7 +441,7 @@ test('getMovers: hideStale drops trades older than 30 minutes', async () => {
 });
 
 test('getMovers: High Volume view is the filter row ranked by the Sort field', async () => {
-  const byVolume = await getMovers({ view: 'volume', sort: 'volume', minVolume: 0, minPrice: 0, limit: 50 });
+  const byVolume = await getMovers(market, { view: 'volume', sort: 'volume', minVolume: 0, minPrice: 0, limit: 50 });
   const items = byVolume.items ?? [];
   assert.ok(items.length > 1);
   const volumes = items.map((i) => i.volume24h ?? 0);
@@ -469,7 +449,7 @@ test('getMovers: High Volume view is the filter row ranked by the Sort field', a
 
   // Unlike the retired special views it has no ranking of its own, so the Sort
   // field re-orders it instead of being silently ignored.
-  const byPrice = await getMovers({ view: 'volume', sort: 'price', minVolume: 0, minPrice: 0, limit: 50 });
+  const byPrice = await getMovers(market, { view: 'volume', sort: 'price', minVolume: 0, minPrice: 0, limit: 50 });
   const prices = (byPrice.items ?? []).map((i) => i.currentPrice ?? 0);
   for (let i = 1; i < prices.length; i++) assert.ok(prices[i - 1]! >= prices[i]!);
   assert.notDeepEqual(items.map((i) => i.id), (byPrice.items ?? []).map((i) => i.id));
@@ -481,7 +461,7 @@ test('getMovers: High Volume view is the filter row ranked by the Sort field', a
   assert.equal(byVolume.fallers, undefined);
 
   // The rising/falling halves of that same filter row do add up to it.
-  const split = await getMovers({ view: 'risers', sort: 'volume', minVolume: 0, minPrice: 0, limit: 50 });
+  const split = await getMovers(market, { view: 'risers', sort: 'volume', minVolume: 0, minPrice: 0, limit: 50 });
   assert.deepEqual(
     new Set(items.map((i) => i.id)),
     new Set([...(split.risers ?? []), ...(split.fallers ?? [])].map((i) => i.id))
@@ -489,8 +469,8 @@ test('getMovers: High Volume view is the filter row ranked by the Sort field', a
 });
 
 test('getMovers: sortDir flips every sort key, and defaults to descending', async () => {
-  const desc = await getMovers({ minVolume: 0, minPrice: 0, sort: 'price', limit: 50 });
-  const asc = await getMovers({ minVolume: 0, minPrice: 0, sort: 'price', sortDir: 'asc', limit: 50 });
+  const desc = await getMovers(market, { minVolume: 0, minPrice: 0, sort: 'price', limit: 50 });
+  const asc = await getMovers(market, { minVolume: 0, minPrice: 0, sort: 'price', sortDir: 'asc', limit: 50 });
 
   const descPrices = (desc.risers ?? []).map((i) => i.currentPrice ?? 0);
   for (let i = 1; i < descPrices.length; i++) assert.ok(descPrices[i - 1]! >= descPrices[i]!);
@@ -503,14 +483,14 @@ test('getMovers: sortDir flips every sort key, and defaults to descending', asyn
 
   // The Dropping view leads with the biggest fallers because the client asks
   // for ascending there, not because getMovers special-cases the bucket.
-  const dropping = await getMovers({ minVolume: 0, minPrice: 0, sort: 'pctChange', sortDir: 'asc', limit: 50 });
+  const dropping = await getMovers(market, { minVolume: 0, minPrice: 0, sort: 'pctChange', sortDir: 'asc', limit: 50 });
   const pcts = (dropping.fallers ?? []).map((i) => i.pctChange);
   for (let i = 1; i < pcts.length; i++) assert.ok(pcts[i - 1]! <= pcts[i]!);
 });
 
 test('getMovers: maxAgeMinutes drops trades older than the cutoff', async () => {
-  const wide = await getMovers({ minVolume: 0, minPrice: 0, maxAgeMinutes: 120 });
-  const narrow = await getMovers({ minVolume: 0, minPrice: 0, maxAgeMinutes: 5 });
+  const wide = await getMovers(market, { minVolume: 0, minPrice: 0, maxAgeMinutes: 120 });
+  const narrow = await getMovers(market, { minVolume: 0, minPrice: 0, maxAgeMinutes: 5 });
   const idsWide = new Set([...(wide.risers ?? []), ...(wide.fallers ?? [])].map((i) => i.id));
   const idsNarrow = new Set([...(narrow.risers ?? []), ...(narrow.fallers ?? [])].map((i) => i.id));
   assert.ok(idsWide.has(9)); // Stale item is ~60 min old: inside 120, outside 5
@@ -518,8 +498,8 @@ test('getMovers: maxAgeMinutes drops trades older than the cutoff', async () => 
 });
 
 test('getMovers: Random view is deterministic for a given seed and ignores nothing but freshness/volume', async () => {
-  const first = await getMovers({ view: 'random', seed: 'abc', minVolume: 0, minPrice: 0, limit: 50 });
-  const second = await getMovers({ view: 'random', seed: 'abc', minVolume: 0, minPrice: 0, limit: 50 });
+  const first = await getMovers(market, { view: 'random', seed: 'abc', minVolume: 0, minPrice: 0, limit: 50 });
+  const second = await getMovers(market, { view: 'random', seed: 'abc', minVolume: 0, minPrice: 0, limit: 50 });
   assert.deepEqual(
     (first.items ?? []).map((i) => i.id),
     (second.items ?? []).map((i) => i.id)
@@ -537,7 +517,7 @@ test('getMovers: Random view is deterministic for a given seed and ignores nothi
 });
 
 test('getItemDetail: full tax/margin/roi/alch/range math for one item', async () => {
-  const detail = await getItemDetail(1, '1w');
+  const detail = await getItemDetail(market, 1, '1w');
 
   assert.equal(detail.high, 15000);
   assert.equal(detail.low, 14500);
@@ -569,20 +549,20 @@ test('getItemDetail: full tax/margin/roi/alch/range math for one item', async ()
 });
 
 test('getItemDetail: an old, one-sided or unknown item is handled correctly', async () => {
-  const stale = await getItemDetail(9, '1w');
+  const stale = await getItemDetail(market, 9, '1w');
   assert.equal(stale.stale, true); // both sides an hour old, past the 30 minute cutoff
 
-  const oneSided = await getItemDetail(13, '1w');
+  const oneSided = await getItemDetail(market, 13, '1w');
   assert.equal(oneSided.high, 999);
   assert.equal(oneSided.low, null);
   assert.equal(oneSided.margin, null); // needs both sides
   assert.equal(oneSided.marginAfterTax, null);
 
-  await assert.rejects(getItemDetail(999999, '1w'), /Unknown item id/);
+  await assert.rejects(getItemDetail(market, 999999, '1w'), /Unknown item id/);
 });
 
 test('searchItems: exact beats prefix beats substring, ties broken by volume, case-insensitive', async () => {
-  const results = await searchItems('Dagger');
+  const results = await searchItems(market, 'Dagger');
   const ids = results.map((r) => r.id);
 
   const exactIdx = ids.indexOf(10); // "Dagger"
@@ -595,18 +575,18 @@ test('searchItems: exact beats prefix beats substring, ties broken by volume, ca
   assert.ok(speedIdx < pIdx); // both are "starts with" - higher volume (8000 > 3000) wins the tie
   assert.ok(pIdx < bronzeIdx); // "starts with" beats plain substring
 
-  assert.deepEqual(await searchItems('   '), []);
-  assert.deepEqual(await searchItems(''), []);
+  assert.deepEqual(await searchItems(market, '   '), []);
+  assert.deepEqual(await searchItems(market, ''), []);
 });
 
 test('searchItems filters members before taking the top results, so F2P searches fill up', async () => {
-  const f2p = (await searchItems('Dagger', 'f2p', 2)).map((r) => r.id);
+  const f2p = (await searchItems(market, 'Dagger', 'f2p', 2)).map((r) => r.id);
   assert.deepEqual(f2p, [10, 11]);
-  assert.ok((await searchItems('Dagger', 'members')).every((r) => r.members));
+  assert.ok((await searchItems(market, 'Dagger', 'members')).every((r) => r.members));
 });
 
 test('getFlipCandidates: buy/sell/margin math, and both-sides-required filters out one-sided markets', async () => {
-  const result = await getFlipCandidates({ minVolume: 0, minPrice: 0, pageSize: 50 });
+  const result = await getFlipCandidates(market, { minVolume: 0, minPrice: 0, pageSize: 50 });
   const scimitar = result.items.find((i) => i.id === 1)!;
   assert.equal(scimitar.buy, 14500);
   assert.equal(scimitar.sell, 15000);
@@ -619,62 +599,62 @@ test('getFlipCandidates: buy/sell/margin math, and both-sides-required filters o
 });
 
 test('getFlipCandidates: minMargin uses after-tax profit, minRoi/maxAgeMinutes/membersOnly/maxCapital/name all narrow the set', async () => {
-  const cheapOnly = await getFlipCandidates({ maxCapital: 1_000_000, minVolume: 0, minPrice: 0, pageSize: 50 });
+  const cheapOnly = await getFlipCandidates(market, { maxCapital: 1_000_000, minVolume: 0, minPrice: 0, pageSize: 50 });
   assert.ok(!cheapOnly.items.some((i) => i.id === 3)); // Party hat's capital is ~580m gp
 
-  const freshOnly = await getFlipCandidates({ maxAgeMinutes: 5, minVolume: 0, minPrice: 0, pageSize: 50 });
+  const freshOnly = await getFlipCandidates(market, { maxAgeMinutes: 5, minVolume: 0, minPrice: 0, pageSize: 50 });
   assert.ok(!freshOnly.items.some((i) => i.id === 9)); // Stale item traded an hour ago
 
-  const daggersOnly = await getFlipCandidates({ name: 'dagger', minVolume: 0, minPrice: 0, pageSize: 50 });
+  const daggersOnly = await getFlipCandidates(market, { name: 'dagger', minVolume: 0, minPrice: 0, pageSize: 50 });
   assert.deepEqual(
     new Set(daggersOnly.items.map((i) => i.id)),
     new Set([10, 11, 12, 16])
   );
 
-  const membersOnly = await getFlipCandidates({ membersOnly: 'members', minVolume: 0, minPrice: 0, pageSize: 50 });
+  const membersOnly = await getFlipCandidates(market, { membersOnly: 'members', minVolume: 0, minPrice: 0, pageSize: 50 });
   assert.ok(membersOnly.items.every((i) => FIXTURES.find((f) => f.id === i.id)!.members));
 });
 
 test('getFlipCandidates: ids bypasses every scan filter (watchlist behavior)', async () => {
-  const result = await getFlipCandidates({ ids: [9], maxAgeMinutes: 1, minVolume: 1_000_000_000 });
+  const result = await getFlipCandidates(market, { ids: [9], maxAgeMinutes: 1, minVolume: 1_000_000_000 });
   assert.equal(result.items.length, 1);
   assert.equal(result.items[0]!.id, 9); // filters that would normally exclude it are skipped
 });
 
 test('getFlipCandidates: bankroll affordability clamps by limit OR by what you can afford, whichever is smaller', async () => {
   // 100,000 / 14,500 = 6 affordable units, well under the 100-unit limit.
-  const limitedByBankroll = await getFlipCandidates({ ids: [1], bankroll: 100_000 });
+  const limitedByBankroll = await getFlipCandidates(market, { ids: [1], bankroll: 100_000 });
   const scimitar = limitedByBankroll.items[0]!;
   assert.equal(scimitar.affordableUnits, Math.floor(100_000 / 14500));
   assert.equal(scimitar.realisticProfit, scimitar.profit * Math.floor(100_000 / 14500));
 
   // A huge bankroll against Lobster's buy limit of 1000 should clamp to the limit.
-  const limitedByLimit = await getFlipCandidates({ ids: [2], bankroll: 100_000_000 });
+  const limitedByLimit = await getFlipCandidates(market, { ids: [2], bankroll: 100_000_000 });
   const lobster = limitedByLimit.items[0]!;
   assert.equal(lobster.affordableUnits, 1000);
   assert.equal(lobster.realisticProfit, lobster.profit * 1000);
 });
 
 test('getFlipCandidates: sorting (ascending/descending, including by name) and pagination', async () => {
-  const cheapestFirst = await getFlipCandidates({ sort: 'buy', sortDir: 'asc', minVolume: 0, minPrice: 0, pageSize: 50 });
+  const cheapestFirst = await getFlipCandidates(market, { sort: 'buy', sortDir: 'asc', minVolume: 0, minPrice: 0, pageSize: 50 });
   for (let i = 1; i < cheapestFirst.items.length; i++) {
     assert.ok(cheapestFirst.items[i - 1]!.buy <= cheapestFirst.items[i]!.buy);
   }
 
-  const alphabetical = await getFlipCandidates({ sort: 'name', sortDir: 'asc', minVolume: 0, minPrice: 0, pageSize: 50 });
+  const alphabetical = await getFlipCandidates(market, { sort: 'name', sortDir: 'asc', minVolume: 0, minPrice: 0, pageSize: 50 });
   for (let i = 1; i < alphabetical.items.length; i++) {
     assert.ok(alphabetical.items[i - 1]!.name.localeCompare(alphabetical.items[i]!.name) <= 0);
   }
 
   const pageSize = 5;
-  const all = await getFlipCandidates({ minVolume: 0, minPrice: 0, pageSize });
+  const all = await getFlipCandidates(market, { minVolume: 0, minPrice: 0, pageSize });
   const expectedTotalPages = Math.max(1, Math.ceil(BOTH_SIDED.length / pageSize));
   assert.equal(all.consideredCount, BOTH_SIDED.length);
   assert.equal(all.totalPages, expectedTotalPages);
   assert.equal(all.items.length, Math.min(pageSize, BOTH_SIDED.length));
 
   // A page number past the end clamps back to the last real page instead of coming back empty.
-  const pastTheEnd = await getFlipCandidates({ minVolume: 0, minPrice: 0, pageSize, page: 999 });
+  const pastTheEnd = await getFlipCandidates(market, { minVolume: 0, minPrice: 0, pageSize, page: 999 });
   assert.equal(pastTheEnd.page, expectedTotalPages);
   assert.ok(pastTheEnd.items.length > 0);
 });
@@ -689,7 +669,7 @@ test('getFlipCandidates sorts by every column the Flip Helper offers, highest fi
     realisticProfit: (r) => r.realisticProfit ?? r.profitPerLimit,
   };
   for (const [sort, value] of Object.entries(columns)) {
-    const { items } = await getFlipCandidates({ sort: sort as never, bankroll: 1_000_000, minVolume: 0, minPrice: 0, pageSize: 50 });
+    const { items } = await getFlipCandidates(market, { sort: sort as never, bankroll: 1_000_000, minVolume: 0, minPrice: 0, pageSize: 50 });
     const values = items.map((r) => value(r) ?? -Infinity);
     assert.ok(values.length > 1, sort);
     assert.deepEqual(values, [...values].sort((a, b) => b - a), sort);
@@ -697,7 +677,7 @@ test('getFlipCandidates sorts by every column the Flip Helper offers, highest fi
 });
 
 test('getFlipCandidates: marginVsAvg is current spread over the 24h-average spread, and minMarginVsAvg / sort use it', async () => {
-  const all = await getFlipCandidates({ minVolume: 0, minPrice: 0, pageSize: 50 });
+  const all = await getFlipCandidates(market, { minVolume: 0, minPrice: 0, pageSize: 50 });
   const scimitar = all.items.find((i) => i.id === 1)!;
   const spread = all.items.find((i) => i.id === 6)!;
   // Rune scimitar: raw margin 500, 24h avg margin 14800-14300 = 500 -> exactly 1x.
@@ -705,18 +685,18 @@ test('getFlipCandidates: marginVsAvg is current spread over the 24h-average spre
   // Spread item: raw margin 1000, 24h avg margin 4800-4200 = 600 -> 1.67x.
   assert.equal(spread.marginVsAvg, 1000 / (4800 - 4200));
 
-  const widening = await getFlipCandidates({ minMarginVsAvg: 1.5, minVolume: 0, minPrice: 0, pageSize: 50 });
+  const widening = await getFlipCandidates(market, { minMarginVsAvg: 1.5, minVolume: 0, minPrice: 0, pageSize: 50 });
   assert.ok(widening.items.some((i) => i.id === 6)); // 1.67x clears the 1.5 bar
   assert.ok(!widening.items.some((i) => i.id === 1)); // 1.0x does not
   assert.ok(widening.items.every((i) => (i.marginVsAvg ?? 0) >= 1.5));
 
-  const sorted = await getFlipCandidates({ sort: 'marginVsAvg', minMarginVsAvg: 1.5, minVolume: 0, minPrice: 0, pageSize: 50 });
+  const sorted = await getFlipCandidates(market, { sort: 'marginVsAvg', minMarginVsAvg: 1.5, minVolume: 0, minPrice: 0, pageSize: 50 });
   const ratios = sorted.items.map((i) => i.marginVsAvg ?? 0);
   for (let i = 1; i < ratios.length; i++) assert.ok(ratios[i - 1]! >= ratios[i]!);
 });
 
 test('getFlipCandidates: score is a 0-100 blend and sorts descending', async () => {
-  const result = await getFlipCandidates({ sort: 'score', minVolume: 0, minPrice: 0, pageSize: 50 });
+  const result = await getFlipCandidates(market, { sort: 'score', minVolume: 0, minPrice: 0, pageSize: 50 });
   for (const item of result.items) {
     assert.ok(Number.isInteger(item.score));
     assert.ok(item.score >= 0 && item.score <= 100);
@@ -726,7 +706,7 @@ test('getFlipCandidates: score is a 0-100 blend and sorts descending', async () 
 });
 
 test('getFlipCandidates: gpPerHour is margin after tax throttled by limit fill rate and daily volume', async () => {
-  const result = await getFlipCandidates({ sort: 'gpPerHour', minVolume: 0, minPrice: 0, pageSize: 50 });
+  const result = await getFlipCandidates(market, { sort: 'gpPerHour', minVolume: 0, minPrice: 0, pageSize: 50 });
 
   for (const item of result.items) {
     if (item.profit <= 0 || item.limit == null) {

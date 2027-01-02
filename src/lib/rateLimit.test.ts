@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rateLimit, pruneStale, envLimit } from './rateLimit.js';
+import { rateLimit, pruneStale } from './rateLimit.js';
 import type { Request, Response, NextFunction } from 'express';
 
 function fakeReq(ip = '127.0.0.1'): Request {
@@ -72,27 +72,4 @@ test('pruneStale drops keys with only stale timestamps, keeps live ones', () => 
   ]);
   pruneStale(hits, now, 60_000);
   assert.deepEqual([...hits.keys()], ['fresh']);
-});
-
-// RATE_LIMIT_MAX= (blank, the shape .env.example uses) used to parse as 0,
-// which this module reads as "never limit" - so blanking the line silently
-// removed brute-force protection from /api/auth/login.
-test('envLimit treats a blank or junk value as unset, but honours an explicit 0', () => {
-  const KEY = 'OSRS_TEST_LIMIT';
-  const cases: [string | undefined, number][] = [
-    [undefined, 120],
-    ['', 120],
-    ['   ', 120],
-    ['not-a-number', 120],
-    ['0', 0],
-    ['5', 5],
-    [' 42 ', 42],
-  ];
-
-  for (const [value, expected] of cases) {
-    if (value === undefined) delete process.env[KEY];
-    else process.env[KEY] = value;
-    assert.equal(envLimit(KEY, 120), expected, `value ${JSON.stringify(value)}`);
-  }
-  delete process.env[KEY];
 });

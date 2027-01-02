@@ -1,23 +1,13 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import type { AddressInfo } from 'node:net';
+import { httpError } from './errors.js';
+import { memoryPriceFeed } from './memoryPriceFeed.test.js';
+import { startApp } from './testApp.test.js';
 
-// This file exercises app.ts's own query-string parsing (num/numOrFallback/
-// whitelisted) through the real /api/ge/* HTTP routes, rather than calling
-// prices.ts's getMovers/getFlipCandidates directly the way prices.test.ts
-// does - the parsing layer between the query string and those functions has
-// no coverage otherwise.
-//
-// Same SYNC_DATA_DIR-before-first-import requirement as app.test.ts.
-const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-ge-routes-test-'));
-const watchlistTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'osrs-ge-routes-watchlist-test-'));
-process.env.SYNC_DATA_DIR = tmpDir;
-process.env.WATCHLIST_DATA_DIR = watchlistTmpDir;
-process.env.JWT_SECRET = 'ge-routes-test-secret';
-process.env.RATE_LIMIT_MAX = '0';
+// This file exercises the query-string reading (readMoversQuery and
+// readFlipsQuery in src/shared) through the real /api/ge/* HTTP routes, rather
+// than calling prices.ts's getMovers/getFlipCandidates directly the way
+// prices.test.ts does.
 
 // One fixture item: priced so it's a riser (current > 24h-ago) with plenty
 // of volume, a real buy limit, and trades ~10 min old - fresh enough to clear
@@ -27,56 +17,36 @@ const ITEM_ID = 1;
 const nowSec = Math.floor(Date.now() / 1000);
 const TRADE_TIME = nowSec - 600;
 
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-}
-
-const originalFetch = globalThis.fetch;
-let base = '';
 let timeseriesCalls = 0;
 let timeseriesFails = false;
 
-globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
-  const u = String(url);
-  // Requests to this test's own Express server pass through untouched -
-  // only upstream wiki-price-API-shaped URLs get stubbed below.
-  if (base && u.startsWith(base)) return originalFetch(url, init);
-
-  if (u.endsWith('/mapping')) {
-    return jsonResponse([{ id: ITEM_ID, name: 'Test Item', members: false, icon: 'Test_Item.png', limit: 100, highalch: 0 }]);
-  }
-  if (u.endsWith('/latest')) {
-    return jsonResponse({ data: { [ITEM_ID]: { high: 1000, highTime: TRADE_TIME, low: 900, lowTime: TRADE_TIME } } });
-  }
-  if (u.endsWith('/24h')) {
-    return jsonResponse({ data: { [ITEM_ID]: { avgHighPrice: 800, avgLowPrice: 750, highPriceVolume: 2000, lowPriceVolume: 2000 } } });
-  }
-  if (u.includes('index_lite.ws')) {
-    const skills = Array.from({ length: 25 }, (_, i) => `${i + 1},99,13034431`);
-    return new Response([...skills, ...Array.from({ length: 21 }, () => '-1,-1')].join('\n'), { status: 200 });
-  }
-  if (u.includes('/timeseries?')) {
+const priceFeed = memoryPriceFeed({
+  mapping: [{ id: ITEM_ID, name: 'Test Item', members: false, icon: 'Test_Item.png', limit: 100, highalch: 0 }],
+  latest: { [ITEM_ID]: { high: 1000, highTime: TRADE_TIME, low: 900, lowTime: TRADE_TIME } },
+  day: { [ITEM_ID]: { avgHighPrice: 800, avgLowPrice: 750, highPriceVolume: 2000, lowPriceVolume: 2000 } },
+  hour: () => ({ [ITEM_ID]: { avgHighPrice: 950, avgLowPrice: 900 } }),
+  timeseries: () => {
     timeseriesCalls++;
-    if (timeseriesFails) return new Response('upstream down', { status: 503 });
-    return jsonResponse({ data: [{ timestamp: TRADE_TIME - 3600, avgHighPrice: 990, avgLowPrice: 890, highPriceVolume: 5, lowPriceVolume: 6 }] });
-  }
-  if (u.includes('/1h?timestamp=')) {
-    return jsonResponse({ data: { [ITEM_ID]: { avgHighPrice: 950, avgLowPrice: 900 } } });
-  }
-  return new Response('not found', { status: 404 });
+    if (timeseriesFails) {
+      throw httpError('Prices API request failed: /timeseries', 502);
+    }
+    return [{ timestamp: TRADE_TIME - 3600, avgHighPrice: 990, avgLowPrice: 890, highPriceVolume: 5, lowPriceVolume: 6 }];
+  },
+});
+
+// The hiscores lookup goes to Jagex. Requests to this test's own Express
+// server pass through untouched.
+const originalFetch = globalThis.fetch;
+globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+  if (!String(url).includes('index_lite.ws')) return originalFetch(url, init);
+  const skills = Array.from({ length: 25 }, (_, i) => `${i + 1},99,13034431`);
+  return new Response([...skills, ...Array.from({ length: 21 }, () => '-1,-1')].join('\n'), { status: 200 });
 }) as typeof fetch;
 
-const { createApp } = await import('./app.js');
-const app = createApp();
-const server = app.listen(0);
-await new Promise<void>((resolve) => server.once('listening', resolve));
-base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+const { base } = await startApp({ JWT_SECRET: 'ge-routes-test-secret' }, { priceFeed });
 
-after(async () => {
+after(() => {
   globalThis.fetch = originalFetch;
-  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-  await fs.rm(tmpDir, { recursive: true, force: true });
-  await fs.rm(watchlistTmpDir, { recursive: true, force: true });
 });
 
 test('/api/ge/movers falls back to defaults for unrecognized sort/view/membersOnly instead of erroring', async () => {

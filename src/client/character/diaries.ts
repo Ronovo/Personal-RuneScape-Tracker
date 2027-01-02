@@ -1,6 +1,7 @@
 import { fmt, escapeHtml, syncHelpHtml, fmtSyncedAt, el } from '../format.js';
 import type { DiaryProgressData, DiaryTier } from '../../shared/api.js';
-import { loadSyncedTab, pillClass } from './context.js';
+import { loadSyncedTab, syncedEmptyText } from '../syncedTab.js';
+import { pillClass } from './context.js';
 import type { CharacterTabContext } from './context.js';
 
 const TIER_LABELS: Record<DiaryTier, string> = {
@@ -29,6 +30,11 @@ function renderDiaries(data: DiaryProgressData): void {
   el('diariesTotal').textContent = fmt(data.summary.total);
   el('diariesLastSynced').textContent = fmtSyncedAt(data.syncedAt);
 
+  if (!data.areas.length) {
+    diaryAreasEl.innerHTML = `<p class="status">${syncedEmptyText('achievement diaries')}</p>`;
+    return;
+  }
+
   diaryAreasEl.innerHTML = data.areas.map((area) => {
     const isKaramjaPartial = area.area === 'KARAMJA' && area.total < 4;
     const tiers = area.tiers.map((tier) => {
@@ -50,6 +56,7 @@ function renderDiaries(data: DiaryProgressData): void {
 
 export function initDiariesTab(refs: DiariesTabRefs): void {
   syncHelpEl = refs.syncHelpEl;
+  syncHelpEl.innerHTML = DIARY_SYNC_HELP_HTML;
   resultEl = refs.resultEl;
   diaryAreasEl = refs.areasEl;
 }
@@ -57,10 +64,9 @@ export function initDiariesTab(refs: DiariesTabRefs): void {
 export function loadDiaries(username: string, ctx: CharacterTabContext): Promise<void> {
   return loadSyncedTab<DiaryProgressData>({
     url: `/api/diaries/${encodeURIComponent(username)}`,
-    ctx,
+    ...ctx,
     resultEl,
     syncHelpEl,
-    syncHelpHtml: DIARY_SYNC_HELP_HTML,
     errorText: 'Failed to load achievement diaries',
     render: renderDiaries,
   });

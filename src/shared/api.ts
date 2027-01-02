@@ -1,6 +1,9 @@
 // The shapes the /api/* sync and character routes return, shared by the code that builds them and
 // the code that renders them.
 
+/** The whole error text when an API token is missing or no longer good. Any other 401 says what was wrong. */
+export const UNAUTHORIZED = 'Unauthorized';
+
 // ---- Hiscores (Jagex) ----
 
 export interface SkillEntry {
@@ -162,7 +165,7 @@ export interface CombatAchievementData {
 // region/difficulty/activityType come from the plugin's own task list, joined
 // server-side onto the synced taskId (src/lib/leaguetaskmeta.ts). The sync
 // itself only carries taskId/completedAt/source - see CompletedTaskRecord in
-// src/lib/sync.ts, which is deliberately a different (and differently named)
+// src/lib/leaguetasks.ts, which is deliberately a different (and differently named)
 // type from this one.
 
 export interface CompletedTaskWithMeta {
@@ -186,12 +189,4 @@ export interface LeaguesTasksData {
   syncedAt: string;
   completedTasks: CompletedTaskWithMeta[];
   filters: TaskFilterOptions;
-}
-
-// ---- Errors ----
-// Every /api error response is `{ error: string }`; see jsonErrors() in
-// src/lib/app.ts.
-
-export interface ApiErrorBody {
-  error?: string;
 }

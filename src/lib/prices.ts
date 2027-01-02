@@ -1,21 +1,17 @@
 import { httpError } from './errors.js';
-import { fetchWithUserAgent, makeCacheSlot } from './http.js';
-import { geTax as computeGeTax } from '../shared/getax.js';
-import type { MappingItem, LatestPrices, DayPrices, DayEntry, MoversOptions, ConfidenceInfo, FlipCandidatesOptions } from './types.js';
-import type { TimeseriesPoint, PriceRange, MoverItem, MoversResult, RangeStats, ItemDetail, SearchResult, Confidence, FlipRow, FlipItem, FlipsResult, MembersFilter } from '../shared/types.js';
 import { wikiImageUrl } from './http.js';
+import type { PriceFeed } from './priceFeed.js';
+import { geTax as computeGeTax } from '../shared/getax.js';
+import type { MappingItem, LatestPrices, DayPrices, DayEntry, ConfidenceInfo } from './types.js';
+import { FLIPS_DEFAULTS } from '../shared/flipsQuery.js';
+import type { FlipsQuery } from '../shared/flipsQuery.js';
+import { MOVERS_DEFAULTS } from '../shared/moversQuery.js';
+import type { MoversQuery } from '../shared/moversQuery.js';
+import { clamp, whitelisted } from '../shared/queryValues.js';
+import { PRICE_RANGES } from '../shared/types.js';
+import type { TimeseriesPoint, PriceRange, MoverItem, MoversResult, RangeStats, ItemDetail, SearchResult, Confidence, FlipRow, FlipItem, FlipsResult, MembersFilter } from '../shared/types.js';
 
-const BASE = 'https://prices.runescape.wiki/api/v1/osrs';
-
-// Mapping is 24h (it barely changes). Latest + /24h are shared by movers,
-// item detail, search, and flips. Joined movers / raw flip rows refresh
-// with those blobs; item detail is keyed per id:range and kept shorter.
-const MAPPING_TTL_MS = 24 * 60 * 60 * 1000;
-const MOVERS_TTL_MS = 5 * 60 * 1000;
 const ITEM_DETAIL_TTL_MS = 60 * 1000;
-const FLIPS_TTL_MS = 5 * 60 * 1000;
-const LATEST_TTL_MS = 5 * 60 * 1000;
-const DAY_TTL_MS = 5 * 60 * 1000;
 
 // FIFO cap so the range picker (id:range keys) can't grow without bound
 const ITEM_CACHE_MAX = 300;
@@ -55,12 +51,36 @@ const TAX_EXEMPT_NAMES = new Set([
   'Watering can'
 ]);
 
-const mappingCache = makeCacheSlot<Map<number, MappingItem>>(MAPPING_TTL_MS);
-const moversCache = makeCacheSlot<MoverItem[]>(MOVERS_TTL_MS);
-const latestCache = makeCacheSlot<LatestPrices>(LATEST_TTL_MS);
-const dayCache = makeCacheSlot<DayPrices>(DAY_TTL_MS);
-const flipsRawCache = makeCacheSlot<FlipRow[]>(FLIPS_TTL_MS);
-const itemDetailCache = new Map<string, { at: number; data: ItemDetail }>();
+/** The GE and Flip Helper views of one price feed, with what it has already worked out from it. */
+export interface Market {
+  readonly feed: PriceFeed;
+  readonly movers: () => Promise<Array<MoverItem>>;
+  readonly flipRows: () => Promise<Array<FlipRow>>;
+  readonly itemDetails: Map<string, { at: number; data: ItemDetail }>;
+}
+
+/** Rows worked out from the feed's latest and 24h prices, and worked out again only when the feed has new ones. */
+function joinedRows<Row>(
+  feed: PriceFeed, join: (latest: LatestPrices, day: DayPrices) => Promise<Array<Row>>,
+): () => Promise<Array<Row>> {
+  let built: { latest: LatestPrices; day: DayPrices; rows: Array<Row> } | null = null;
+  return async () => {
+    const [latest, day] = await Promise.all([feed.latest(), feed.day()]);
+    if (built?.latest !== latest || built.day !== day) {
+      built = { latest, day, rows: await join(latest, day) };
+    }
+    return built.rows;
+  };
+}
+
+export function openMarket(feed: PriceFeed): Market {
+  return {
+    feed,
+    movers: joinedRows(feed, (latest, day) => joinMovers(feed, latest, day)),
+    flipRows: joinedRows(feed, (latest, day) => joinFlipRows(feed, latest, day)),
+    itemDetails: new Map(),
+  };
+}
 
 // Charged/dosed mapping names look like "Energy potion(4)" - strip the (N)
 // and check the base name against the exempt set.
@@ -79,22 +99,7 @@ export function geTax(price: number | null | undefined, itemName?: string | null
 
 // Unknown/bogus range values fall back to 1 week, so a bad timestep is never requested.
 export function normalizeRange(range: unknown): PriceRange {
-  return typeof range === 'string' && range in RANGES ? (range as PriceRange) : '1w';
-}
-
-// Wiki GET; 502 on non-OK so callers don't parse error HTML as prices.
-async function get<T>(path: string): Promise<T> {
-  const res = await fetchWithUserAgent(`${BASE}${path}`);
-  if (!res.ok) {
-    throw httpError(`Prices API request failed: ${path}`, 502);
-  }
-  return res.json() as Promise<T>;
-}
-
-const iconUrl = wikiImageUrl;
-
-export function clamp(value: number, min: number, max: number): number {
-  return Math.min(Math.max(value, min), max);
+  return whitelisted(range, PRICE_RANGES, '1w');
 }
 
 // Realistic gp/hour: after-tax margin scaled by the slower of the 4h buy-limit
@@ -141,47 +146,13 @@ export function dayVolumes(dayEntry: DayEntry | undefined): {
   return { buyVolume24h, sellVolume24h, volume24h: buyVolume24h + sellVolume24h };
 }
 
-async function getMapping(): Promise<Map<number, MappingItem>> {
-  const cached = mappingCache.get();
-  if (cached) return cached;
-  const items = await get<MappingItem[]>('/mapping');
-  const byId = new Map(items.map((item) => [item.id, item]));
-  mappingCache.set(byId);
-  return byId;
-}
-
-// Latest insta-buy / insta-sell for every item. Shared across movers, detail, search, flips.
-async function getLatest(): Promise<LatestPrices> {
-  const cached = latestCache.get();
-  if (cached) return cached;
-  const json = await get<{ data: LatestPrices }>('/latest');
-  latestCache.set(json.data);
-  return json.data;
-}
-
-// True 24h average prices + volumes.
-async function get24h(): Promise<DayPrices> {
-  const cached = dayCache.get();
-  if (cached) return cached;
-  const json = await get<{ data: DayPrices }>('/24h');
-  dayCache.set(json.data);
-  return json.data;
-}
-
 // Keyed `${id}:${range}`. Map insertion order is FIFO; drop the oldest when over cap.
-function cacheItemDetail(key: string, data: ItemDetail): void {
-  if (!itemDetailCache.has(key) && itemDetailCache.size >= ITEM_CACHE_MAX) {
-    const oldest = itemDetailCache.keys().next().value;
-    if (oldest !== undefined) itemDetailCache.delete(oldest);
+function cacheItemDetail(itemDetails: Market['itemDetails'], key: string, data: ItemDetail): void {
+  if (!itemDetails.has(key) && itemDetails.size >= ITEM_CACHE_MAX) {
+    const oldest = itemDetails.keys().next().value;
+    if (oldest !== undefined) itemDetails.delete(oldest);
   }
-  itemDetailCache.set(key, { at: Date.now(), data });
-}
-
-// Wiki responses are keyed by string id; callers hold either a number or the
-// original string key. Property access coerces a number to its string form, so
-// one lookup covers both - the guard here is the nullable object, not the key.
-function entry<T>(obj: Record<string, T> | undefined | null, id: number | string): T | undefined {
-  return obj ? obj[String(id)] : undefined;
+  itemDetails.set(key, { at: Date.now(), data });
 }
 
 function stdev(values: number[]): number | null {
@@ -241,7 +212,7 @@ function* pricedItems(
     const high = cur.high ?? null;
     const low = cur.low ?? null;
     const buyLimit = item.limit ?? null;
-    const dayEntry = entry(day, key);
+    const dayEntry = day[key];
     const volumes = dayVolumes(dayEntry);
     const spread = spreadFromHighLow(high, low, buyLimit, item.name);
     const lastTrade = Math.max(cur.highTime ?? 0, cur.lowTime ?? 0);
@@ -251,7 +222,7 @@ function* pricedItems(
       id,
       name: item.name,
       members: item.members,
-      icon: iconUrl(item.icon),
+      icon: wikiImageUrl(item.icon),
       high,
       low,
       highTime: cur.highTime ?? null,
@@ -267,39 +238,34 @@ function* pricedItems(
   }
 }
 
-// Builds the shared GE view cache. Hourly snapshots drive the 1h/6h % change
+// Builds the shared GE view. Hourly snapshots drive the 1h/6h % change
 // columns; /24h supplies true daily volume.
-async function getJoinedPriceData(): Promise<MoverItem[]> {
-  const cached = moversCache.get();
-  if (cached) return cached;
-
-  const byId = await getMapping();
+async function joinMovers(feed: PriceFeed, latest: LatestPrices, day: DayPrices): Promise<Array<MoverItem>> {
+  const byId = await feed.mapping();
   const nowHour = Math.floor(Date.now() / 1000 / 3600) * 3600;
   const hourAgo = nowHour - 3600;
   const sixHoursAgo = nowHour - 6 * 3600;
   const dayAgoHour = nowHour - 24 * 3600;
 
-  const [latest, past1h, past6h, past24h, day] = await Promise.all([
-    getLatest(),
-    get<{ data: DayPrices }>(`/1h?timestamp=${hourAgo}`),
-    get<{ data: DayPrices }>(`/1h?timestamp=${sixHoursAgo}`),
-    get<{ data: DayPrices }>(`/1h?timestamp=${dayAgoHour}`),
-    get24h()
+  const [past1h, past6h, past24h] = await Promise.all([
+    feed.hour(hourAgo),
+    feed.hour(sixHoursAgo),
+    feed.hour(dayAgoHour),
   ]);
 
   const nowSec = Math.floor(Date.now() / 1000);
   const joined: MoverItem[] = [];
   for (const p of pricedItems(byId, latest, day, nowSec)) {
     // A mover needs something to have moved from: no 24h-ago price, no row.
-    const past24hEntry = past24h.data[p.key];
+    const past24hEntry = past24h[p.key];
     if (!past24hEntry) continue;
 
     const currentPrice = p.high ?? p.low;
     const pastPrice = past24hEntry.avgHighPrice ?? past24hEntry.avgLowPrice;
     if (!currentPrice || !pastPrice) continue;
 
-    const past1hPrice = past1h.data[p.key]?.avgHighPrice ?? past1h.data[p.key]?.avgLowPrice ?? null;
-    const past6hPrice = past6h.data[p.key]?.avgHighPrice ?? past6h.data[p.key]?.avgLowPrice ?? null;
+    const past1hPrice = past1h[p.key]?.avgHighPrice ?? past1h[p.key]?.avgLowPrice ?? null;
+    const past6hPrice = past6h[p.key]?.avgHighPrice ?? past6h[p.key]?.avgLowPrice ?? null;
 
     joined.push({
       id: p.id,
@@ -324,26 +290,16 @@ async function getJoinedPriceData(): Promise<MoverItem[]> {
     });
   }
 
-  moversCache.set(joined);
   return joined;
 }
 
 // Filters the joined list and returns its pages. The client sends 'asc' for
 // Dropping-by-%-change, which is what makes that view lead with the biggest fallers.
-export async function getMovers({
-  minVolume = 500,
-  minPrice = 50,
-  maxPrice = Infinity,
-  maxAgeMinutes = Infinity,
-  hideStale = false,
-  membersOnly = 'all',
-  sort = 'pctChange',
-  sortDir = 'desc',
-  limit = 25,
-  view = 'risers',
-  seed = ''
-}: MoversOptions = {}): Promise<MoversResult> {
-  const joined = await getJoinedPriceData();
+export async function getMovers(market: Market, query: Partial<MoversQuery> = {}): Promise<MoversResult> {
+  const {
+    minVolume, minPrice, maxPrice, maxAgeMinutes, hideStale, membersOnly, sort, sortDir, limit, view, seed,
+  } = { ...MOVERS_DEFAULTS, ...query };
+  const joined = await market.movers();
   const nowSec = Math.floor(Date.now() / 1000);
   const maxAgeSeconds = Number.isFinite(maxAgeMinutes) ? maxAgeMinutes * 60 : Infinity;
 
@@ -465,14 +421,14 @@ export function rangeStats(history: TimeseriesPoint[], current: number | null): 
 // selected timeseries range and flip/alch stats derived from data already in hand.
 // `range` is normalised by the caller (normalizeRange at the route edge), so
 // an unknown value can never reach the timestep lookup below.
-export async function getItemDetail(id: number, range: PriceRange = '1w'): Promise<ItemDetail> {
+export async function getItemDetail({ feed, itemDetails }: Market, id: number, range: PriceRange = '1w'): Promise<ItemDetail> {
   const cacheKey = `${id}:${range}`;
-  const cached = itemDetailCache.get(cacheKey);
+  const cached = itemDetails.get(cacheKey);
   if (cached && Date.now() - cached.at < ITEM_DETAIL_TTL_MS) {
     return cached.data;
   }
 
-  const byId = await getMapping();
+  const byId = await feed.mapping();
   const item = byId.get(id);
   if (!item) {
     throw httpError('Unknown item id', 404);
@@ -480,13 +436,13 @@ export async function getItemDetail(id: number, range: PriceRange = '1w'): Promi
 
   const { timestep, keep } = RANGES[range];
   const [latest, series, day] = await Promise.all([
-    getLatest(),
-    get<{ data: TimeseriesPoint[] }>(`/timeseries?id=${id}&timestep=${timestep}`),
-    get24h()
+    feed.latest(),
+    feed.timeseries(id, timestep),
+    feed.day()
   ]);
 
-  const cur = entry(latest, id);
-  const history = (series.data ?? []).slice(-keep);
+  const cur = latest[id];
+  const history = series.slice(-keep);
   const nowSec = Math.floor(Date.now() / 1000);
   const dayAgoSec = nowSec - 24 * 3600;
 
@@ -495,7 +451,7 @@ export async function getItemDetail(id: number, range: PriceRange = '1w'): Promi
     return Math.abs(point.timestamp - dayAgoSec) < Math.abs(closest.timestamp - dayAgoSec) ? point : closest;
   }, null);
 
-  const dayEntry = entry(day, id);
+  const dayEntry = day[id];
   const { buyVolume24h, sellVolume24h, volume24h } = dayVolumes(dayEntry);
   const avgHigh24h = dayEntry?.avgHighPrice ?? null;
   const avgLow24h = dayEntry?.avgLowPrice ?? null;
@@ -517,7 +473,7 @@ export async function getItemDetail(id: number, range: PriceRange = '1w'): Promi
   const ages = [highAge, lowAge].filter((a): a is number => a != null);
   const stale = ages.length === 0 || Math.max(...ages) > STALE_SECONDS;
 
-  const nature = entry(latest, NATURE_RUNE_ID);
+  const nature = latest[NATURE_RUNE_ID];
   const natureRunePrice = nature?.high ?? nature?.low ?? null;
   const alchProfit = item.highalch != null && low != null && natureRunePrice != null
     ? item.highalch - low - natureRunePrice
@@ -530,7 +486,7 @@ export async function getItemDetail(id: number, range: PriceRange = '1w'): Promi
     name: item.name,
     examine: item.examine,
     members: item.members,
-    icon: iconUrl(item.icon),
+    icon: wikiImageUrl(item.icon),
     buyLimit,
     highalch: item.highalch ?? null,
     lowalch: item.lowalch ?? null,
@@ -562,7 +518,7 @@ export async function getItemDetail(id: number, range: PriceRange = '1w'): Promi
     history
   };
 
-  cacheItemDetail(cacheKey, data);
+  cacheItemDetail(itemDetails, cacheKey, data);
   return data;
 }
 
@@ -579,14 +535,19 @@ export function matchScore(name: string, q: string): number {
 // Scores all mapping matches server-side, then returns the top 25 by match
 // quality then volume. Falls back to /latest for a price when the item has
 // no movers row.
-export async function searchItems(query: string, membersOnly: MembersFilter = 'all', limit = 25): Promise<SearchResult[]> {
-  const byId = await getMapping();
+export async function searchItems(
+  market: Market,
+  query: string,
+  membersOnly: MembersFilter = 'all',
+  limit = 25,
+): Promise<SearchResult[]> {
+  const byId = await market.feed.mapping();
   const q = query.trim().toLowerCase();
   if (!q) return [];
 
   const [joined, latest] = await Promise.all([
-    getJoinedPriceData().catch(() => [] as MoverItem[]),
-    getLatest().catch((): LatestPrices => ({}))
+    market.movers().catch(() => [] as MoverItem[]),
+    market.feed.latest().catch((): LatestPrices => ({}))
   ]);
   const priceById = new Map(joined.map((j) => [j.id, j]));
 
@@ -595,13 +556,13 @@ export async function searchItems(query: string, membersOnly: MembersFilter = 'a
     const score = matchScore(item.name, q);
     if (score < 0 || !passesMembersFilter(item.members, membersOnly)) continue;
     const priced = priceById.get(item.id);
-    const cur = entry(latest, item.id);
+    const cur = latest[item.id];
     const currentPrice = priced?.currentPrice ?? cur?.high ?? cur?.low ?? null;
     results.push({
       id: item.id,
       name: item.name,
       members: item.members,
-      icon: iconUrl(item.icon),
+      icon: wikiImageUrl(item.icon),
       currentPrice,
       pctChange: priced?.pctChange ?? null,
       volume24h: priced?.volume24h ?? 0,
@@ -680,12 +641,9 @@ function flipScore(
   ));
 }
 
-// One join of mapping + latest + /24h, cached 5 min. Filtering/sorting happens per request.
-async function getFlipRows(): Promise<FlipRow[]> {
-  const cached = flipsRawCache.get();
-  if (cached) return cached;
-
-  const [byId, latest, day] = await Promise.all([getMapping(), getLatest(), get24h()]);
+// One join of mapping + latest + /24h. Filtering/sorting happens per request.
+async function joinFlipRows(feed: PriceFeed, latest: LatestPrices, day: DayPrices): Promise<Array<FlipRow>> {
+  const byId = await feed.mapping();
   const nowSec = Math.floor(Date.now() / 1000);
   const rows: FlipRow[] = [];
 
@@ -734,7 +692,6 @@ async function getFlipRows(): Promise<FlipRow[]> {
     });
   }
 
-  flipsRawCache.set(rows);
   return rows;
 }
 
@@ -758,27 +715,14 @@ function withBankrollColumns(row: FlipRow, bankroll: number | null): FlipItem {
 
 // Ranked flip scanner. `ids` (watchlist / deep-link) bypasses the filters so
 // pinned items always come back. Bankroll adds how many you can actually afford.
-export async function getFlipCandidates({
-  minVolume = 0,
-  minPrice = 0,
-  maxPrice = Infinity,
-  minMargin = 0,
-  minRoi = 0,
-  minMarginVsAvg = 0,
-  maxAgeMinutes = Infinity,
-  membersOnly = 'all',
-  bankroll = null,
-  sort = 'profitPerLimit',
-  sortDir = 'desc',
-  page = 1,
-  pageSize = 50,
-  ids = null,
-  maxCapital = null,
-  name
-}: FlipCandidatesOptions = {}): Promise<FlipsResult> {
-  const rows = await getFlipRows();
-  const idSet = ids && ids.length ? new Set(ids) : null;
-  const nameQuery = name?.trim().toLowerCase() || null;
+export async function getFlipCandidates(market: Market, query: Partial<FlipsQuery> = {}): Promise<FlipsResult> {
+  const {
+    minVolume, minPrice, maxPrice, minMargin, minRoi, minMarginVsAvg, maxAgeMinutes, membersOnly, bankroll,
+    sort, sortDir, page, pageSize, ids, maxCapital, name,
+  } = { ...FLIPS_DEFAULTS, ...query };
+  const rows = await market.flipRows();
+  const idSet = ids.length > 0 ? new Set(ids) : null;
+  const nameQuery = name.trim().toLowerCase() || null;
 
   let filtered: FlipRow[];
   if (idSet) {

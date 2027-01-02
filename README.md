@@ -91,7 +91,7 @@ Whichever sections a full-sync request omits are left untouched, keeping
 whatever that player last synced for them.
 
 Configure the URL and token first, in the Sync Tool's **Sync Settings** card
-(see [Authentication](#authentication-two-postures-one-token-type)), then from the Sync Tool's sidebar:
+(see [Authentication](#authentication-three-postures-one-token-type)), then from the Sync Tool's sidebar:
 
 - **Sync Tasks** - posts to `/api/sync/tasks` with only your completed league tasks, read from the Leagues Tasks plugin.
 - **Sync Quests** - posts to `/api/sync/quests` with only your quest states.
@@ -106,16 +106,20 @@ Configure the URL and token first, in the Sync Tool's **Sync Settings** card
   is included only if it was already captured (open the log and use its Sync
   button first); otherwise that section is omitted so the server keeps the last dump.
 
-A player who has never synced a given section (or is syncing for the first
-time altogether) simply has that section stay empty/absent until a sync
-includes it: no sync ever wipes a section by leaving it out. The same
-protection covers a list section (completed tasks, quests, diaries) sent as an
-explicit **empty** array, as a re-installed plugin does while its local store
-has nothing to send yet: that's still treated as "nothing to update," not as
-"clear what's stored," so a reinstall can't silently wipe a player's synced
-history either. A stored section the server can no longer read (say RuneLite
-added a quest state) is dropped with a warning in the log instead of blocking
-that player's reads and syncs.
+A section a player has never synced answers 404, and its tab shows the
+plugin's setup steps. A section that was synced with nothing in it is not the
+same thing: it answers 200 and its tab shows it as empty (`Synced, with no
+combat achievements.`), so a skilling account with no boss kills reads as
+synced, not as missing.
+
+No sync ever wipes a section by leaving it out. The same protection covers a
+list section (completed tasks, quests, diaries) sent as an explicit **empty**
+array when something is already stored: that is treated as "nothing to
+update," not as "clear what's stored." Today's plugin leaves an empty list out
+of the request instead of sending it, so this guards against other callers. A
+stored section the server can no longer read (say RuneLite added a quest
+state) is dropped with a warning in the log instead of blocking that player's
+reads and syncs.
 
 ## Run locally
 
@@ -132,14 +136,14 @@ can open `http://<computer-address>:4123`.
 `npm start` builds both TypeScript targets and then runs `dist/server.js`. Set
 the `PORT` environment variable to override port 4123.
 
-### Authentication (two postures, one token type)
+### Authentication (three postures, one token type)
 
 Every credential is a JWT signed with `JWT_SECRET`. There is no separate shared-secret
 path. `LAN_MODE` picks the deployment posture:
 
 | Env | Posture | Behaviour |
 |---|---|---|
-| `JWT_SECRET` + `LAN_MODE=1` | **LAN** | Server mints one stable wildcard token (any player, no account) and prints it on startup. |
+| `JWT_SECRET` + `LAN_MODE=1` | **LAN** | Server mints one stable LAN token (any player, no account) and prints it on startup. |
 | `JWT_SECRET` only | **Public** | Per-player accounts; each personal token is scoped to that player's RSNs. |
 | neither | **Guest** | Hiscores + Grand Exchange only. Sync POSTs fail closed with 401. |
 
@@ -169,7 +173,7 @@ The token is the same every restart as long as `JWT_SECRET` is unchanged.
 `SYNC_ALLOWED_USERS=zezima, other` still limits which RSNs it can sync or read.
 
 **Never set `LAN_MODE` on an internet-exposed host** - `GET /api/auth/status`
-returns the wildcard token to any caller. Use public posture there.
+returns the LAN token to any caller. Use public posture there.
 
 #### Public website
 
@@ -178,8 +182,8 @@ $env:JWT_SECRET = "a-long-random-secret"
 npm start
 ```
 
-Use HTTPS in production. Registration and sign-in are enabled; the wildcard token
-is not mintable. Sign in stores a personal JWT in the browser automatically. The
+Use HTTPS in production. Registration and sign-in are enabled; the LAN token
+is not mintable. Sign in stores an account token in the browser automatically. The
 app emits `Strict-Transport-Security` on HTTPS responses automatically - set
 `TRUST_PROXY=1` so it fires when TLS is terminated at a reverse proxy.
 
@@ -187,7 +191,7 @@ Each player:
 
 1. Opens the tracker and uses **Sign in** / **Register** in the header (Playing as is hidden until then). Accounts are a username (3-20 letters, numbers, `_` or `-`) and password (8-128 characters with at least one symbol), plus a security question picked when registering; **Forgot password?** resets the password with its answer, and a reset stops every token issued before it. Usernames are public: registering says when one is taken, and **Forgot password?** says when there is no such account.
 2. Clicks **Copy plugin token** and pastes it into Ronovo's Sync Tool's **Sync Settings → API Token** in RuneLite
-3. Logs into OSRS and syncs. The first sync binds that Jagex account and claims the character name. Alts on the same Jagex account claim automatically when you sync them with the same token. A different Jagex account needs a different site login.
+3. Logs into OSRS and syncs. The first sync as a character claims its name for the login, and the first sync from a Jagex account binds that Jagex account to the login. Every character you sync with the same token is claimed by the same login, and one login can hold several Jagex accounts. A Jagex account already bound to another login is refused.
 
 With `PORTFOLIO_SSO_URL` (the portfolio's address) and `PORTFOLIO_SSO_PUBLIC_KEY`
 (printed by the portfolio's `python sso.py`) set, the header offers to log in with a portfolio account. It reads
@@ -197,15 +201,17 @@ new one named after the portfolio username, with a number added if that name is 
 login from any device opens the linked account. A new account has no password of its own, so the portfolio is
 the only way into it. Without those two settings the app runs on its own.
 
-That JWT is scoped to RSNs bound this way - syncing or reading another player's data returns 403. Tokens last ~90 days; sign in again and copy a fresh one from **Copy plugin token**. Playing as only chooses whose data you are viewing; it does not grab a name.
+That JWT is scoped to the RSNs claimed this way - syncing or reading another player's data returns 403. Tokens last ~90 days; sign in again and copy a fresh one from **Copy plugin token**. Playing as only chooses whose data you are viewing; it does not grab a name.
+
+To give a name up, play as it and click **Release** beside **Claimed** in the header, then click again to confirm. Releasing deletes that player's synced data and Flip watchlist from the server. Bankrolls stay, and so does the login's tie to the Jagex account. Whoever syncs as that name next claims it.
 
 **RSN ownership is first-come-first-served.** Sync binds a character name using
 the `accountHash` in the request body, which the RuneLite plugin derives from
 the logged-in Jagex account - but the server has no Jagex-side proof of
 ownership. A direct API caller could bind an *unclaimed* name to their own
-login; the real owner would then get a 403 until an admin deletes
-`data/users/rsn-claims/<rsn>.json` (and the `hash-claims` / user record
-entries). Claimed names are safe. If you run a public instance, know this
+login; the real owner would then get a 403 until that login releases the
+name, or an admin deletes `data/users/rsn-claims/<rsn>.json`, the file that
+decides who holds it. Claimed names are safe. If you run a public instance, know this
 tradeoff; a future version may cross-check the name against Jagex hiscores.
 
 #### Ronovo's Sync Tool settings (both postures)
@@ -214,6 +220,10 @@ tradeoff; a future version may cross-check the name against Jagex hiscores.
 - **API Token** - the value from **Copy plugin token** in the tracker header (the printed token on a LAN host; a personal token after sign-in on a public host)
 
 Hiscores and Grand Exchange stay public. Character plugin tabs, Leagues Tasks, and Flip watchlist require auth when `JWT_SECRET` is configured.
+
+On a server without accounts (guest or LAN), registering, logging in and both password reset steps answer 404 `Accounts are not enabled on this server`.
+
+Two limits guard accounts, both counted in memory by the running server. Five wrong passwords in a row lock that username for a minute, whoever sends the sixth: `Too many wrong passwords. Wait a minute and try again.` (429). And the server makes at most 20 new accounts in any 10 minutes: `Too many new accounts right now. Try again in a few minutes.` (429). Accounts made by a portfolio login do not count toward that.
 
 Optional hardening:
 
@@ -239,9 +249,10 @@ says which upstream request failed (502).
 | GET | `/api/health` | none | Uptime check; ahead of the rate limiter, used by the Docker `HEALTHCHECK` |
 | GET | `/api/auth/status` | none | Posture (`guest`/`public`/`lan`) + the LAN token |
 | POST | `/api/auth/register` | none | Create account (public posture only) |
-| POST | `/api/auth/login` | none | Sign in, returns personal JWT (public posture only) |
+| POST | `/api/auth/login` | none | Sign in, returns an account token (public posture only) |
 | POST | `/api/auth/token` | JWT bearer (public) / none (LAN) | Mint a plugin token |
 | GET | `/api/auth/me` | JWT bearer | Current account + claimed RSNs |
+| POST | `/api/auth/release` | JWT bearer | Give up the claim on `{ "rsn": ... }` and delete that player's synced data and watchlist |
 | POST | `/api/auth/reset-question` | none | The security question for a username |
 | POST | `/api/auth/reset-password` | none | New password, given the security answer |
 | POST | `/api/auth/portfolio` | none | Trade the one-time code from a portfolio login for a JWT |
@@ -338,6 +349,7 @@ npm run restart        # stop, then start - for picking up a fresh build/config
 npm run scrape:quests  # Refresh src/lib/quest-metadata.json from the wiki
 npm run scrape:combatachievements  # Refresh combat achievement metadata from the wiki
 npm run import:leagues -- <path>   # Refresh leagues-task-metadata.json from the plugin's leagues_tasks.json
+npm run import:account-rules       # Read the account rules again from the installed ronovo_portfolio_auth (needs Python)
 ```
 
 ### Coverage
